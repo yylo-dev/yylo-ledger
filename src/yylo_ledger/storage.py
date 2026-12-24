@@ -233,6 +233,15 @@ class TaskStorage:
                 if archived_id == task_id:
                     raise ArchiveFormatError(f"task exists in both hot and cold tiers: {task_id}")
             return "hot", hot, None
+        # A legacy unprefixed ID may belong to a Document or Artifact. Prove
+        # the Task miss from the sealed inventory *before* refreshing SQLite:
+        # a missing disposable cache would otherwise decode every hot task.
+        if not (self.juno_root / 'archive').exists():
+            return None
+        if not self.cache.path.exists():
+            from .archive import scan_archive_id_inventory
+            if scan_archive_id_inventory(self.juno_root).get(task_id.casefold()) != task_id:
+                return None
         entry = self._archive_entry_after_canonical_miss_check(task_id)
         if entry and entry["task_id"] != task_id:
             entry = None

@@ -96,6 +96,14 @@ def test_public_cli_hot_cold_missing_get_and_create_avoid_full_rebuild(tmp_path,
     assert rebuilds == 0
 
 
+def test_exact_absence_uses_verified_inventory_before_query_cache(tmp_path, monkeypatch):
+    storage, _ = archived_repository(tmp_path)
+    storage.cache.path.unlink()
+    monkeypatch.setattr(storage, '_ensure_query_cache', lambda: pytest.fail('refreshed the query cache'))
+    assert storage.find_task_exact('Cc3Cc3') is None
+    assert storage.find_task_exact('aa1aa1') is None  # case-folded hit is not an exact match
+
+
 def test_hot_cli_get_succeeds_with_named_warning_when_cache_is_missing(tmp_path, monkeypatch, capsys):
     storage, root = archived_repository(tmp_path)
     storage.create_task(id="Bb2Bb2", body="hot task", status="todo")
