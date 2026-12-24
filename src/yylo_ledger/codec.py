@@ -4,12 +4,15 @@ from __future__ import annotations
 import io
 import json
 import math
+import threading
 from datetime import date, datetime
 from typing import Any, Mapping, MutableMapping
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap
 from ruamel.yaml.error import YAMLError
+
+_SAFE_YAML_LOCAL = threading.local()
 
 
 BODY_START = "<!-- juno:body:start -->"
@@ -84,6 +87,15 @@ class MarkdownTaskCodec:
         return yaml
 
     @staticmethod
+    def _safe_yaml() -> YAML:
+        yaml = getattr(_SAFE_YAML_LOCAL, "yaml", None)
+        if yaml is None:
+            yaml = YAML(typ="safe", pure=False)
+            yaml.allow_duplicate_keys = False
+            _SAFE_YAML_LOCAL.yaml = yaml
+        return yaml
+
+    @staticmethod
     def _split(text: str):
         if "\r" in text:
             raise TaskFormatError("task files must use LF line endings")
@@ -111,14 +123,9 @@ class MarkdownTaskCodec:
         response = response_segment[1:-1]
         return yaml_text, body, response
 
-    def loads(self, text: str) -> MutableMapping[str, Any]:
-        yaml_text, body, response = self._split(text)
-        # Let ruamel distinguish tags from quoted scalar content. Any custom-tag
-        # object it constructs is rejected below as non-JSON-compatible.
-        try:
-            metadata = self._yaml().load(yaml_text) or CommentedMap()
-        except YAMLError as exc:
-            raise TaskFormatError(f"invalid YAML front matter: {exc}") from exc
+    def _validate_and_finalize(
+        self, metadata: Any, body: str, response: str
+    ) -> MutableMapping[str, Any]:
         if not isinstance(metadata, MutableMapping):
             raise TaskFormatError("YAML front matter must be a map")
         try:
@@ -140,6 +147,30 @@ class MarkdownTaskCodec:
         metadata["body"] = body
         metadata["agent_response"] = response
         return order_task_fields(metadata)
+
+    def loads(self, text: str) -> MutableMapping[str, Any]:
+        """Round-trip decode preserving YAML comments and scalar quoting."""
+        yaml_text, body, response = self._split(text)
+        # Let ruamel distinguish tags from quoted scalar content. Any custom-tag
+        # object it constructs is rejected below as non-JSON-compatible.
+        try:
+            metadata = self._yaml().load(yaml_text) or CommentedMap()
+        except YAMLError as exc:
+            raise TaskFormatError(f"invalid YAML front matter: {exc}") from exc
+        return self._validate_and_finalize(metadata, body, response)
+
+    def loads_fast(self, text: str) -> MutableMapping[str, Any]:
+        """Fast read-only decode using ruamel's C safe loader with identical validation."""
+        yaml_text, body, response = self._split(text)
+        try:
+            metadata = self._safe_yaml().load(yaml_text)
+        except YAMLError as exc:
+            if "could not determine a constructor for the tag" in str(exc):
+                raise TaskFormatError(f"unsupported YAML value: {exc}") from exc
+            raise TaskFormatError(f"invalid YAML front matter: {exc}") from exc
+        if metadata is None:
+            metadata = {}
+        return self._validate_and_finalize(metadata, body, response)
 
     def dumps(self, record: Mapping[str, Any]) -> str:
         # Work on an ordered copy: callers may hold ruamel nodes used for direct

@@ -317,3 +317,36 @@ def test_conversion_dry_run_and_lossless_export(native, tmp_path):
     storage.export_legacy(exported)
     restored = json.loads(exported.read_text())
     assert restored["custom"] == {"x": 1}
+
+
+def test_cache_not_invalidated_by_unrelated_cli_config_keys(native, monkeypatch):
+    storage, root = native
+    storage.create_task(id="Ab1Cd2", body="keep cache warm", status="todo")
+    storage.rebuild_cache()
+
+    # Simulate wrapper invocation passing --config .juno_task/config.json with
+    # CLI-only keys (promptMacros, defaultModels, help_text) that do not affect
+    # SQLite indexing.
+    cli_config_path = root / ".juno_task" / "tasks" / "cli_config.json"
+    cli_config_data = {
+        "storage": {"base_path": ".juno_task/tasks", "file_pattern": "*/*.md", "default_file": ""},
+        "custom_fields": {"due_date": {"type": "date"}},
+        "promptMacros": {"global": {"chart": "ASCII chart"}},
+        "defaultModels": {"pi": ":gpt"},
+        "help_text": {"general": "Different CLI help text"},
+    }
+    cli_config_path.write_text(json.dumps(cli_config_data), encoding="utf-8")
+    cli_storage = TaskStorage(Config(str(cli_config_path)))
+    assert cli_storage.cache.path == storage.cache.path
+
+    rebuilds = []
+    original_rebuild = TaskStorage.rebuild_cache
+
+    def track_rebuild(self, *args, **kwargs):
+        rebuilds.append(1)
+        return original_rebuild(self, *args, **kwargs)
+
+    monkeypatch.setattr(TaskStorage, "rebuild_cache", track_rebuild)
+    result = cli_storage.query_collection(filters={}, limit=5)
+    assert [t["id"] for t in result["tasks"]] == ["Ab1Cd2"]
+    assert rebuilds == []

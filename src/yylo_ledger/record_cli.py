@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -127,9 +128,13 @@ def _add_update(parser: argparse.ArgumentParser, group: str) -> None:
         parser.add_argument("--successor-id")
 
 
-def add_record_parsers(subparsers: argparse._SubParsersAction) -> None:
+def add_record_parsers(
+    subparsers: argparse._SubParsersAction,
+    only_group: Optional[str] = None,
+) -> None:
     """Install generic and typed v2 groups. No group defines ``remove``."""
-    for group in ("record", *TYPED_GROUPS):
+    groups = (only_group,) if only_group is not None else ("record", *TYPED_GROUPS)
+    for group in groups:
         parser = subparsers.add_parser(
             group, allow_abbrev=False,
             help=("Native Record API v2" if group == "record" else f"Typed {group} Record API v2"),
@@ -356,8 +361,7 @@ class RecordCLI:
             cold_ids.add(record["id"])
             self._archive_search_records[record["id"]] = record
             result.append(IndexedRecord(record, tier="archive", locator="archive:" + record["id"]))
-        for path in sorted(self.tasks.tasks_root.glob("*/*.md")):
-            task = self.tasks._read_path(path)
+        for task in self.tasks.read_all_tasks():
             result.append(IndexedRecord(task_record_projection(task), locator="task:" + task["id"]))
         for store, kind in ((self.documents, "document"), (self.artifacts, "artifact")):
             for directory in sorted(store.records_root.glob("*/*")):
@@ -369,14 +373,48 @@ class RecordCLI:
 
     def _source_revision(self) -> str:
         """Cheaply invalidate the disposable index without reading Artifact payload objects."""
-        paths = list(self.tasks.tasks_root.glob("*/*.md"))
-        for root in (self.documents.records_root, self.artifacts.records_root, self.root / "archive"):
-            if root.is_dir():
-                paths.extend(path for path in root.rglob("*") if path.is_file())
+        root_str = os.fspath(self.root)
+        prefix_len = len(root_str) + (0 if root_str.endswith(os.sep) else 1)
         state = []
-        for path in sorted(paths):
-            stat = path.stat()
-            state.append((str(path.relative_to(self.root)), stat.st_size, stat.st_mtime_ns))
+        tasks_root_str = os.fspath(self.tasks.tasks_root)
+        if os.path.isdir(tasks_root_str):
+            try:
+                with os.scandir(tasks_root_str) as shard_it:
+                    for shard in shard_it:
+                        if not shard.is_dir(follow_symlinks=True):
+                            continue
+                        with os.scandir(shard.path) as file_it:
+                            for entry in file_it:
+                                if not entry.name.endswith(".md"):
+                                    continue
+                                st = entry.stat(follow_symlinks=True)
+                                rel = entry.path[prefix_len:]
+                                if os.sep != "/":
+                                    rel = rel.replace(os.sep, "/")
+                                state.append((rel, st.st_size, st.st_mtime_ns))
+            except OSError:
+                pass
+        for root in (self.documents.records_root, self.artifacts.records_root, self.root / "archive"):
+            root_path_str = os.fspath(root)
+            if not os.path.isdir(root_path_str):
+                continue
+            stack = [root_path_str]
+            while stack:
+                current = stack.pop()
+                try:
+                    with os.scandir(current) as it:
+                        for entry in it:
+                            if entry.is_dir(follow_symlinks=True):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=True):
+                                st = entry.stat(follow_symlinks=True)
+                                rel = entry.path[prefix_len:]
+                                if os.sep != "/":
+                                    rel = rel.replace(os.sep, "/")
+                                state.append((rel, st.st_size, st.st_mtime_ns))
+                except OSError:
+                    continue
+        state.sort(key=lambda item: item[0])
         return hashlib.sha256(json.dumps(state, separators=(",", ":")).encode()).hexdigest()
 
     def _canonical(self, tier: str, locator: str, record_id: str) -> Mapping[str, Any]:

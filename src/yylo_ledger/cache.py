@@ -88,7 +88,72 @@ class TaskCache:
         return json.loads(json.dumps(record, default=lambda value: value.isoformat()))
 
     @staticmethod
+    def _resolve_git_dirs(repository_root: Path) -> Optional[Tuple[Path, Path]]:
+        """Resolve (git_dir, common_dir) without spawning git when safe."""
+        if os.environ.get("GIT_DIR") or os.environ.get("GIT_COMMON_DIR") or os.environ.get("GIT_WORK_TREE"):
+            return None
+        current = repository_root.resolve()
+        while True:
+            dot_git = current / ".git"
+            if dot_git.is_dir():
+                return dot_git, dot_git
+            if dot_git.is_file():
+                try:
+                    raw = dot_git.read_text(encoding="utf-8").strip()
+                except OSError:
+                    return None
+                if not raw.startswith("gitdir:"):
+                    return None
+                target = raw[len("gitdir:"):].strip()
+                git_dir = Path(target)
+                if not git_dir.is_absolute():
+                    git_dir = (current / git_dir).resolve()
+                else:
+                    git_dir = git_dir.resolve()
+                commondir_file = git_dir / "commondir"
+                if commondir_file.is_file():
+                    try:
+                        rel = commondir_file.read_text(encoding="utf-8").strip()
+                        common_dir = (git_dir / rel).resolve() if not Path(rel).is_absolute() else Path(rel).resolve()
+                    except OSError:
+                        return None
+                else:
+                    common_dir = git_dir
+                return git_dir, common_dir
+            parent = current.parent
+            if parent == current:
+                return None
+            current = parent
+
+    @staticmethod
     def _head(repository_root: Path) -> Optional[str]:
+        dirs = TaskCache._resolve_git_dirs(repository_root)
+        if dirs is not None:
+            git_dir, common_dir = dirs
+            try:
+                head_text = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+                if head_text.startswith("ref:"):
+                    ref_name = head_text[4:].strip()
+                    for base in (git_dir, common_dir):
+                        ref_path = base / ref_name
+                        if ref_path.is_file():
+                            sha = ref_path.read_text(encoding="utf-8").strip()
+                            if len(sha) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in sha):
+                                return sha
+                    packed = common_dir / "packed-refs"
+                    if packed.is_file():
+                        suffix = " " + ref_name
+                        for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                            if not line or line[0] in ("#", "^"):
+                                continue
+                            if line.endswith(suffix):
+                                sha = line[:-len(suffix)].strip()
+                                if len(sha) in (40, 64):
+                                    return sha
+                elif len(head_text) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in head_text):
+                    return head_text
+            except OSError:
+                pass
         try:
             return subprocess.check_output(["git", "-C", str(repository_root), "rev-parse", "HEAD"],
                                            text=True, stderr=subprocess.DEVNULL).strip()
@@ -177,11 +242,59 @@ class TaskCache:
 
     @staticmethod
     def _directory_signature(tasks_root: Path) -> str:
-        rows = [(path.name, path.stat().st_mtime_ns) for path in tasks_root.iterdir() if path.is_dir()]
+        try:
+            rows = [
+                (entry.name, entry.stat(follow_symlinks=True).st_mtime_ns)
+                for entry in os.scandir(tasks_root)
+                if entry.is_dir(follow_symlinks=True)
+            ]
+        except OSError:
+            rows = []
+        return hashlib.sha256(json.dumps(sorted(rows), separators=(",", ":")).encode()).hexdigest()
+
+    @staticmethod
+    def _archive_dir_signature(archive_root: Path) -> str:
+        if not archive_root.is_dir():
+            return "absent"
+        rows = []
+        stack = [os.fspath(archive_root)]
+        prefix = os.fspath(archive_root)
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        st = entry.stat(follow_symlinks=False)
+                        rel = entry.path[len(prefix) + 1:]
+                        if entry.is_dir(follow_symlinks=False):
+                            rows.append((rel, 1, st.st_mtime_ns))
+                            stack.append(entry.path)
+                        else:
+                            rows.append((rel, 0, st.st_size, st.st_mtime_ns))
+            except OSError:
+                return "error"
         return hashlib.sha256(json.dumps(sorted(rows), separators=(",", ":")).encode()).hexdigest()
 
     @staticmethod
     def _index_signature(repository_root: Path) -> str:
+        index_env = os.environ.get("GIT_INDEX_FILE")
+        if index_env:
+            try:
+                p = Path(index_env)
+                if not p.is_absolute():
+                    p = repository_root / p
+                stat = p.stat()
+                return f"{stat.st_size}:{stat.st_mtime_ns}"
+            except OSError:
+                return "missing"
+        dirs = TaskCache._resolve_git_dirs(repository_root)
+        if dirs is not None:
+            git_dir, _ = dirs
+            try:
+                stat = (git_dir / "index").stat()
+                return f"{stat.st_size}:{stat.st_mtime_ns}"
+            except OSError:
+                return "missing"
         try:
             relative = subprocess.check_output(["git", "-C", str(repository_root), "rev-parse", "--git-path", "index"],
                                                text=True, stderr=subprocess.DEVNULL).strip()
@@ -286,10 +399,12 @@ class TaskCache:
                 db.executemany("INSERT INTO archive_tags VALUES (?,?)",
                                ((item["task_id"], str(tag)) for tag in item["feature_tags"]))
             self._finish_metadata(db, repository_root, config_hash, rebuild=True)
+            archive_root = repository_root / ".juno_task/archive"
             db.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", (
                 ("archive_inventory_sha256", archive_inventory),
                 ("archive_record_count", str(db.execute("SELECT count(*) FROM archive_tasks").fetchone()[0])),
-                ("archive_tree_identity", self.archive_tree_identity(repository_root))))
+                ("archive_tree_identity", self.archive_tree_identity(repository_root)),
+                ("archive_dir_signature", self._archive_dir_signature(archive_root))))
         # journal_mode=OFF is intentionally fast for the private bulk build but
         # persists in the database header. Restore WAL after the transaction so
         # ordinary read-only commands can overlap with later incremental refreshes.
@@ -302,7 +417,8 @@ class TaskCache:
         return dict(db.execute("SELECT key, value FROM metadata"))
 
     def ensure_fresh(self, tasks_root: Path, repository_root: Path, config_hash: str,
-                     loader: Callable[[Path, bytes], Mapping[str, Any]], hasher: Callable[[Mapping[str, Any]], str]) -> bool:
+                     loader: Callable[[Path, bytes], Mapping[str, Any]], hasher: Callable[[Mapping[str, Any]], str],
+                     *, archive_root: Optional[Path] = None) -> bool:
         if not self.path.exists():
             return False
         try:
@@ -315,16 +431,29 @@ class TaskCache:
                 metadata_changed = False
                 if current_head is not None:
                     if cached_head not in (current_head, None, "outside-git"):
+                        if archive_root is not None:
+                            if metadata.get("archive_tree_identity") != self.archive_tree_identity(repository_root):
+                                return False
                         result = subprocess.run(["git", "-C", str(repository_root), "diff", "--name-only", "-z",
                                                  cached_head, current_head, "--", str(tasks_root)], capture_output=True)
                         if result.returncode != 0: return False
                         changed.update(repository_root / p.decode(errors="surrogateescape") for p in result.stdout.split(b"\0") if p)
+                    elif archive_root is not None and not metadata.get("archive_tree_identity"):
+                        return False
                     # One fsmonitor-aware status query reports tracked staged and
-                    # unstaged paths without traversing untracked task files. This
-                    # avoids separate O(index) diff-files/cached-diff commands.
+                    # unstaged paths across tasks (and archive when requested)
+                    # without traversing untracked files.
+                    status_paths = [str(tasks_root)]
+                    archive_prefix: Optional[str] = None
+                    if archive_root is not None:
+                        try:
+                            archive_prefix = str(archive_root.relative_to(repository_root))
+                            status_paths.append(archive_prefix)
+                        except ValueError:
+                            status_paths.append(str(archive_root))
                     status = subprocess.run(
                         ["git", "-C", str(repository_root), "status", "--porcelain=v1",
-                         "-z", "-uno", "--", str(tasks_root)], capture_output=True)
+                         "-z", "-uno", "--", *status_paths], capture_output=True)
                     if status.returncode != 0:
                         return False
                     entries = status.stdout.split(b"\0")
@@ -337,11 +466,31 @@ class TaskCache:
                         code = entry[:2]
                         raw = entry[3:] if len(entry) >= 4 else b""
                         if raw:
-                            changed.add(repository_root / raw.decode(errors="surrogateescape"))
+                            decoded = raw.decode(errors="surrogateescape")
+                            if archive_prefix is not None and (decoded == archive_prefix or decoded.startswith(archive_prefix + "/")):
+                                return False
+                            changed.add(repository_root / decoded)
                         if b"R" in code or b"C" in code:
                             if index < len(entries) and entries[index]:
-                                changed.add(repository_root / entries[index].decode(errors="surrogateescape"))
+                                decoded2 = entries[index].decode(errors="surrogateescape")
+                                if archive_prefix is not None and (decoded2 == archive_prefix or decoded2.startswith(archive_prefix + "/")):
+                                    return False
+                                changed.add(repository_root / decoded2)
                             index += 1
+                    if archive_root is not None:
+                        archive_sig = self._archive_dir_signature(archive_root)
+                        if archive_sig != metadata.get("archive_dir_signature"):
+                            # Directory changed or signature unrecorded: check for untracked archive files.
+                            if archive_root.is_dir():
+                                rel_arch = archive_prefix if archive_prefix is not None else str(archive_root)
+                                untracked_arch = subprocess.run(
+                                    ["git", "-C", str(repository_root), "ls-files", "--others",
+                                     "--exclude-standard", "--", rel_arch],
+                                    capture_output=True,
+                                ).stdout
+                                if untracked_arch:
+                                    return False
+                            db.execute("INSERT OR REPLACE INTO metadata VALUES ('archive_dir_signature', ?)", (archive_sig,))
                     index_signature = self._index_signature(repository_root)
                     metadata_changed = index_signature != metadata.get("git_index_signature")
                     # Untracked and dirty files need the same byte check.
@@ -351,6 +500,8 @@ class TaskCache:
                         changed.update(Path(p) for p in self._untracked_paths(repository_root, tasks_root))
                         metadata_changed = True
                 else:
+                    if archive_root is not None and archive_root.exists():
+                        return False
                     # Include deleted files too. Never infer freshness from size or mtime.
                     changed.update(tasks_root.glob("*/*.md"))
                     changed.update(Path(row[0]) for row in db.execute("SELECT source_path FROM tasks"))

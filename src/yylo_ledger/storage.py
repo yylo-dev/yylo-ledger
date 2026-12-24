@@ -136,14 +136,15 @@ class TaskStorage:
                 raise ValueError(f"Parse error at {path}: {exc}") from exc
             print(f"Warning: Parse error at {path}: {exc}")
 
-    def _read_path(self, path: Path) -> Dict[str, Any]:
-        return self._decode_path(path, path.read_bytes())
+    def _read_path(self, path: Path, *, round_trip: bool = False) -> Dict[str, Any]:
+        return self._decode_path(path, path.read_bytes(), round_trip=round_trip)
 
-    def _decode_path(self, path: Path, data: bytes) -> Dict[str, Any]:
+    def _decode_path(self, path: Path, data: bytes, *, round_trip: bool = False) -> Dict[str, Any]:
         # Preserve read_text's universal newline semantics. Parse the same
         # snapshot used for cache validation even if the file is replaced.
         text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        record = self.codec.loads(text)
+        use_round_trip = round_trip or getattr(self.codec.loads, "__func__", None) is not type(self.codec).loads
+        record = self.codec.loads(text) if use_round_trip else self.codec.loads_fast(text)
         expected = self.task_path(record["id"])
         if path.stem != record["id"] or path.parent.name != expected.parent.name:
             raise TaskFormatError(f"task id/path mismatch: {path}")
@@ -151,6 +152,26 @@ class TaskStorage:
 
     def _config_hash(self) -> str:
         payload = json.dumps(plain_value(self.config.to_dict()), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def _cache_config_hash(self) -> str:
+        """Hash only config fields that affect derived SQLite query indexing.
+
+        CLI wrapper invocations (`--config .juno_task/config.json`) carry unrelated
+        CLI keys (promptMacros, defaultModels, help_text, etc.) that must not
+        invalidate the disposable query cache shared with direct yylo-ledger calls.
+        """
+        cfg = plain_value(self.config.to_dict())
+        storage_cfg = cfg.get("storage") if isinstance(cfg.get("storage"), Mapping) else {}
+        workflow_cfg = cfg.get("status_workflow") if isinstance(cfg.get("status_workflow"), Mapping) else {}
+        tags_cfg = cfg.get("feature_tags") if isinstance(cfg.get("feature_tags"), Mapping) else {}
+        relevant = {
+            "base_path": storage_cfg.get("base_path", ".juno_task/tasks"),
+            "custom_fields": cfg.get("custom_fields") or {},
+            "status_values": workflow_cfg.get("values") or ["backlog", "todo", "in_progress", "done", "archive"],
+            "tags_case_sensitive": bool(tags_cfg.get("case_sensitive", False)),
+        }
+        payload = json.dumps(relevant, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(payload.encode()).hexdigest()
 
     def read_all_tasks_canonical(self) -> Iterator[Dict[str, Any]]:
@@ -179,7 +200,7 @@ class TaskStorage:
         """Serve collections from a freshness-validated derived cache."""
         with self._cache_refresh_lock():
             fresh = self.cache.ensure_fresh(
-                self.tasks_root, self.project_root, self._config_hash(), self._decode_path, self.normalized_hash
+                self.tasks_root, self.project_root, self._cache_config_hash(), self._decode_path, self.normalized_hash
             )
             if not fresh:
                 TaskStorage.rebuild_cache(self, _cache_lock_held=True)
@@ -323,7 +344,7 @@ class TaskStorage:
             return archived["task_id"]
         with self._cache_refresh_lock():
             fresh = self.cache.ensure_fresh(
-                self.tasks_root, self.project_root, self._config_hash(), self._decode_path, self.normalized_hash
+                self.tasks_root, self.project_root, self._cache_config_hash(), self._decode_path, self.normalized_hash
             )
             if fresh:
                 return self.cache.case_collision(task_id)
@@ -776,7 +797,7 @@ class TaskStorage:
     def _refresh_cache(self, record: Mapping[str, Any], path: Path):
         try:
             self.cache.upsert(plain_value(record), path, self.normalized_hash(record),
-                              self.project_root, self._config_hash())
+                              self.project_root, self._cache_config_hash())
         except Exception:
             # Cache is disposable and never allowed to change mutation truth.
             pass
@@ -917,7 +938,7 @@ class TaskStorage:
             if not path.exists():
                 self._raise_if_archived(task_id)
                 return False
-            current = self._read_path(path)
+            current = self._read_path(path, round_trip=True)
             before_plain = plain_value(current)
             before_hash = self.normalized_hash(current)
             if expected_revision is not None and expected_revision != before_hash:
@@ -967,7 +988,7 @@ class TaskStorage:
                 if not task_path.exists():
                     self._raise_if_archived(record_id)
                     raise RecordError("RECORD_NOT_FOUND", f"hot Record {record_id!r} not found")
-                current = self._read_path(task_path)
+                current = self._read_path(task_path, round_trip=True)
                 before_plain = plain_value(current)
                 before_hash = self.normalized_hash(current)
                 projected = task_record_projection(before_plain)
@@ -1150,7 +1171,7 @@ class TaskStorage:
                     if not path.exists():
                         self._raise_if_archived(task_id)
                         raise ValueError(f"umbrella finalization task not found: {task_id}")
-                    current[task_id] = self._read_path(path)
+                    current[task_id] = self._read_path(path, round_trip=True)
 
                 # A successful apply is an idempotency key, not a request for a
                 # second ledger transition.
@@ -1468,7 +1489,7 @@ class TaskStorage:
             if item["id_fold"] in hot_folds:
                 raise ArchiveFormatError(
                     f"task exists in both hot and cold tiers: {item['task_id']} conflicts with {hot_folds[item['id_fold']]}")
-        self.cache.rebuild(records, self.project_root, self._config_hash(), archive_records, inventory)
+        self.cache.rebuild(records, self.project_root, self._cache_config_hash(), archive_records, inventory)
         return len(records)
 
     def _archive_tree_dirty(self) -> bool:
@@ -1489,13 +1510,10 @@ class TaskStorage:
         # only that short refresh phase; cache.query() remains outside this lease.
         with self._cache_refresh_lock():
             fresh = self.cache.ensure_fresh(
-                self.tasks_root, self.project_root, self._config_hash(), self._decode_path, self.normalized_hash
+                self.tasks_root, self.project_root, self._cache_config_hash(), self._decode_path, self.normalized_hash,
+                archive_root=self.juno_root / "archive",
             )
-            archive_fresh = (
-                self.cache.archive_identity() == self.cache.archive_tree_identity(self.project_root)
-                and not self._archive_tree_dirty()
-            )
-            if not fresh or not archive_fresh:
+            if not fresh:
                 TaskStorage.rebuild_cache(self, _cache_lock_held=True)
 
     def query_collection(self, **kwargs):

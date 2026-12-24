@@ -22,20 +22,48 @@ from .storage import TaskStorage
 from .search import TaskSearch, SearchFilters, OPEN_STATUSES
 from .validators import TaskValidator
 from .codec import order_task_fields
-from .merge import TaskMerger
-from .graph import DependencyGraph
-from .project_registry import (
-    ProjectRegistry, RegistryError, load_access_policy, require_enabled,
-    route_to_project, source_project_root,
-)
-from .archive import (DEFAULT_HARD_MAX_BYTES, DEFAULT_MAX_RECORDS,
-                      DEFAULT_TARGET_BYTES, archive_doctor, create_archive, plan_archive)
-from .record_cli import RecordCLI, TYPED_GROUPS, add_record_parsers, _format as format_records
 from .records import RecordError
 from .record_content import project_content, DEFAULT_CONTENT_BYTES, MAX_CONTENT_BYTES
-from .migration_cli import MigrationCLI, add_migration_parser
-from .skills import SKILLS, SkillInstallError, install as install_skill, status as skill_status
 from . import __version__
+
+TYPED_GROUPS = ("task", "wiki", "pdr", "workflow", "artifact")
+DEFAULT_TARGET_BYTES = 16 * 1024 * 1024
+DEFAULT_HARD_MAX_BYTES = 64 * 1024 * 1024
+DEFAULT_MAX_RECORDS = 10_000
+
+
+def _lazy_import(name: str):
+    if name == 'TaskMerger':
+        from .merge import TaskMerger
+        return TaskMerger
+    if name == 'DependencyGraph':
+        from .graph import DependencyGraph
+        return DependencyGraph
+    if name in ('ProjectRegistry', 'RegistryError', 'load_access_policy', 'require_enabled',
+                'route_to_project', 'source_project_root'):
+        from . import project_registry
+        return getattr(project_registry, name)
+    if name in ('archive_doctor', 'create_archive', 'plan_archive'):
+        from . import archive
+        return getattr(archive, name)
+    if name in ('RecordCLI', 'add_record_parsers', 'format_records'):
+        from . import record_cli
+        return record_cli._format if name == 'format_records' else getattr(record_cli, name)
+    if name in ('MigrationCLI', 'add_migration_parser'):
+        from . import migration_cli
+        return getattr(migration_cli, name)
+    if name in ('SKILLS', 'SkillInstallError', 'install_skill', 'skill_status'):
+        from . import skills
+        if name == 'install_skill':
+            return skills.install
+        if name == 'skill_status':
+            return skills.status
+        return getattr(skills, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __getattr__(name: str):
+    return _lazy_import(name)
 
 
 CONSOLE_COMMAND_NAMES = (
@@ -171,7 +199,17 @@ class TaskCLI:
         self.config = None
         self.storage = None
         self.search = None
-        self.parser = self._create_parser()
+        self._parser = None
+
+    @property
+    def parser(self) -> argparse.ArgumentParser:
+        if self._parser is None:
+            self._parser = self._create_parser()
+        return self._parser
+
+    @parser.setter
+    def parser(self, value: argparse.ArgumentParser) -> None:
+        self._parser = value
 
     def _get_command_name(self) -> str:
         """
@@ -197,9 +235,13 @@ class TaskCLI:
             # Development wrappers and embedded callers use the canonical identity.
             return 'yylo-ledger'
 
-    def _create_parser(self) -> argparse.ArgumentParser:
+    def _create_parser(self, only_command: Optional[str] = None) -> argparse.ArgumentParser:
         """
         Create argument parser with all commands and options.
+
+        When ``only_command`` is provided (and is a known top-level command),
+        skip constructing unrelated subparser trees (such as the 60+ Record v2
+        subparsers during flat task queries) to reduce CLI startup latency.
 
         Returns:
             Configured ArgumentParser
@@ -298,8 +340,20 @@ class TaskCLI:
 
         # Native Record v2 groups. Flat commands below remain the explicit
         # legacy task compatibility surface; they are not silently reinterpreted.
-        add_record_parsers(subparsers)
-        add_migration_parser(subparsers)
+        record_groups = ('record', *TYPED_GROUPS)
+        if only_command in record_groups:
+            from .record_cli import add_record_parsers
+            add_record_parsers(subparsers, only_group=only_command)
+            return parser
+        if only_command == 'migration':
+            from .migration_cli import add_migration_parser
+            add_migration_parser(subparsers)
+            return parser
+        if only_command is None:
+            from .record_cli import add_record_parsers
+            from .migration_cli import add_migration_parser
+            add_record_parsers(subparsers)
+            add_migration_parser(subparsers)
 
         host_parser = subparsers.add_parser(
             'host', help='Serve bounded read-only Record projections', allow_abbrev=False)
@@ -707,6 +761,7 @@ class TaskCLI:
             argument = args[index]
             lowered = argument.lower()
             if lowered == '--project':
+                from .project_registry import RegistryError
                 if alias is not None:
                     raise RegistryError('--project may be specified only once')
                 if index + 1 >= len(args) or args[index + 1].startswith('-'):
@@ -715,6 +770,7 @@ class TaskCLI:
                 index += 2
                 continue
             if lowered.startswith('--project='):
+                from .project_registry import RegistryError
                 if alias is not None:
                     raise RegistryError('--project may be specified only once')
                 alias = argument.split('=', 1)[1]
@@ -727,6 +783,10 @@ class TaskCLI:
         return alias, forwarded
 
     def cmd_project(self, args) -> int:
+        from .project_registry import (
+            ProjectRegistry, RegistryError, load_access_policy, require_enabled,
+            source_project_root,
+        )
         root = source_project_root()
         policy = load_access_policy(root)
         if args.project_command == 'status':
@@ -1389,6 +1449,7 @@ class TaskCLI:
                     new_task_placeholder = {'id': '__new__', 'status': task_data.get('status', 'backlog'), 'blocked_by': valid_blocked}
                     all_tasks.append(new_task_placeholder)
 
+                    from .graph import DependencyGraph
                     graph = DependencyGraph(all_tasks)
 
                     # Check for cycles: for each existing blocker, would adding this edge create a cycle?
@@ -1545,12 +1606,31 @@ class TaskCLI:
             limit = getattr(args, 'max_content_bytes', DEFAULT_CONTENT_BYTES)
             if not 1 <= limit <= MAX_CONTENT_BYTES:
                 raise RecordError('CONTENT_LIMIT_INVALID', f'byte limit must be 1..{MAX_CONTENT_BYTES}')
-            records = RecordCLI(self)
+            records = None
             non_tasks = {}
             task_lookup: Dict[str, Optional[Dict[str, Any]]] = {}
             missing_ids: List[str] = []
+            juno_root = self.storage.juno_root
             for task_id in ordered_ids:
                 lookup_started = time.monotonic()
+                # Fast path for unambiguous hot task IDs: avoid importing
+                # DocumentStore/ArtifactStore/RecordCLI and avoid decoding twice.
+                if not explicit:
+                    valid_id, _ = TaskValidator.validate_id(task_id)
+                    if valid_id:
+                        hot_path = self.storage.task_path(task_id)
+                        shard = task_id[:2].lower()
+                        if (hot_path.is_file()
+                                and not (juno_root / 'documents' / shard / task_id).is_dir()
+                                and not (juno_root / 'artifacts' / shard / task_id).is_dir()):
+                            task = self.storage._read_path(hot_path)
+                            self._emit_phase_timing('exact_task_lookup', lookup_started, task=task_id,
+                                                    tier='hot_or_verified_cold', found=bool(task))
+                            task_lookup[task_id] = task
+                            continue
+                if records is None:
+                    from .record_cli import RecordCLI
+                    records = RecordCLI(self)
                 try:
                     canonical_id, record = records._resolve(task_id)
                 except RecordError as exc:
@@ -1644,6 +1724,7 @@ class TaskCLI:
             rendering_started = time.monotonic()
             selected_format = getattr(args, 'record_get_format', None)
             if non_tasks:
+                from .record_cli import _format as format_records
                 output = format_records(result_tasks, selected_format or self._get_output_format(args))
             else:
                 if selected_format:
@@ -2145,6 +2226,7 @@ class TaskCLI:
             print("TIP: Use --limit N to show more/fewer results", file=sys.stderr)
 
     def cmd_archive_pack(self, args: argparse.Namespace) -> int:
+        from .archive import archive_doctor, create_archive, plan_archive
         if args.archive_pack_command == 'doctor':
             failures = archive_doctor(self.storage.juno_root)
             print(json.dumps({'ok': not failures, 'failures': failures}, ensure_ascii=False))
@@ -2368,6 +2450,7 @@ class TaskCLI:
         """Handle merge command."""
         try:
             # Initialize merger
+            from .merge import TaskMerger
             merger = TaskMerger(self.config)
 
             # Determine source paths
@@ -2609,6 +2692,7 @@ class TaskCLI:
         try:
             return self._cmd_indexed_collection(args, "ready")
             all_tasks = self._load_all_tasks_for_graph()
+            from .graph import DependencyGraph
             graph = DependencyGraph(all_tasks)
             ready_ids = graph.get_ready_tasks()
 
@@ -2702,6 +2786,7 @@ class TaskCLI:
             # Include resolved tasks so the graph can distinguish satisfied
             # historical edges from genuinely missing dependencies. Only open
             # tasks are projected to the user below.
+            from .graph import DependencyGraph
             graph = DependencyGraph(all_tasks)
             score_graph = DependencyGraph(open_tasks)
 
@@ -3327,6 +3412,7 @@ end
             args_to_parse = list(args if args is not None else sys.argv[1:])
             project_alias, args_to_parse = self._extract_project_route(args_to_parse)
             if project_alias is not None:
+                from .project_registry import route_to_project, source_project_root
                 route_to_project(project_alias, args_to_parse, source_project_root())
                 raise AssertionError('project route unexpectedly returned')
 
@@ -3402,8 +3488,34 @@ end
             args_to_parse = self._normalize_arguments(args_to_parse)
             pretty_requested = any(arg == '--pretty' or arg == '-p' for arg in args_to_parse)
 
+            # Identify the target subcommand (if any) before constructing all
+            # 100+ subparsers so common invocations skip unrelated parser trees.
+            target_command: Optional[str] = None
+            idx = 0
+            while idx < len(args_to_parse):
+                tok = args_to_parse[idx]
+                if tok in ('-h', '--help', '--version'):
+                    target_command = None
+                    break
+                if tok in ('-c', '--config', '-f', '--format', '--project'):
+                    idx += 2
+                    continue
+                if tok.startswith(('--config=', '--format=', '--project=')) or tok in ('-p', '--pretty', '--raw', '-v', '--verbose'):
+                    idx += 1
+                    continue
+                if not tok.startswith('-'):
+                    target_command = tok
+                break
+
+            active_parser = (
+                self._parser if self._parser is not None
+                else self._create_parser(only_command=target_command)
+                if target_command in ('record', *TYPED_GROUPS, 'migration', 'list', 'get', 'show', 'search', 'ready', 'create', 'update', 'mark', 'archive', 'archive-pack', 'archive-search', 'deps', 'order', 'history', 'doctor', 'tags', 'merge', 'project', 'skills', 'host', 'cache', 'reconcile', 'convert', 'compatibility', 'export-legacy', 'rollback', 'umbrella-finalize', 'completion', '__complete')
+                else self.parser
+            )
+
             try:
-                parsed_args = self.parser.parse_args(args_to_parse)
+                parsed_args = active_parser.parse_args(args_to_parse)
                 parsed_args._pretty_requested = pretty_requested
                 parsed_args._body_from_stdin = body_from_implicit_stdin
             except SystemExit as e:
@@ -3429,6 +3541,7 @@ end
                 return self.cmd_project(parsed_args)
 
             if parsed_args.command == 'skills':
+                from .skills import SKILLS, SkillInstallError, install as install_skill, status as skill_status
                 try:
                     if parsed_args.skills_command in ('install', 'update'):
                         payload = install_skill(Path.cwd(), parsed_args.skill_version, parsed_args.force)
@@ -3476,9 +3589,11 @@ end
                 return self.show_help(parsed_args)
 
             elif parsed_args.command == 'record' or parsed_args.command in TYPED_GROUPS:
+                from .record_cli import RecordCLI
                 return RecordCLI(self).run(parsed_args)
 
             elif parsed_args.command == 'migration':
+                from .migration_cli import MigrationCLI
                 return MigrationCLI(self).run(parsed_args)
 
             elif parsed_args.command == 'create':
@@ -3549,9 +3664,11 @@ end
                 print(f"Unknown command: {parsed_args.command}", file=sys.stderr)
                 return ExitCode.INVALID_USAGE
 
-        except RegistryError as e:
-            print(f"Project registry error: {e}", file=sys.stderr)
-            return ExitCode.CONFIG_ERROR
+        except Exception as e:
+            if type(e).__name__ == 'RegistryError':
+                print(f"Project registry error: {e}", file=sys.stderr)
+                return ExitCode.CONFIG_ERROR
+            raise
 
         except KeyboardInterrupt:
             print("\nInterrupted", file=sys.stderr)
