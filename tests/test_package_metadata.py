@@ -26,7 +26,7 @@ VERSION_MATCH = re.search(
 assert VERSION_MATCH is not None
 EXPECTED_VERSION = VERSION_MATCH.group(1)
 EXPECTED_CONSOLE_SCRIPTS = {
-    "yylo-ledger": "yylo_ledger.cli:main",
+    "yylo-ledger": "yylo_ledger:console_main",
     "juno-ledger": "yylo_ledger.cli:legacy_main",
     "ledger-juno": "yylo_ledger.cli:legacy_main",
     "jl": "yylo_ledger.cli:legacy_main",
@@ -108,3 +108,19 @@ def test_direct_and_sdist_derived_wheels_keep_runtime_dependency(tmp_path: Path)
     for names in (direct_names, derived_names, sdist_names):
         assert not any(name.endswith("/SKILL.md") for name in names)
         assert not any(slug in name for slug in canonical_slugs for name in names)
+
+
+def test_version_handshake_is_lightweight_and_exports_remain_available():
+    program = """
+import sys
+import yylo_ledger
+assert yylo_ledger.console_main() == 0
+assert 'yylo_ledger.cli' not in sys.modules
+assert 'ruamel.yaml' not in sys.modules
+assert all(getattr(yylo_ledger, key) is not None for key in yylo_ledger.__all__)
+from yylo_ledger.cli import main
+assert yylo_ledger.cli_main is main
+"""
+    result = subprocess.run([sys.executable, "-c", program, "--version"], cwd=ROOT / "src",
+                            check=True, capture_output=True, text=True)
+    assert result.stdout == f"yylo-ledger {EXPECTED_VERSION}\n"

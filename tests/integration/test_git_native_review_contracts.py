@@ -129,6 +129,38 @@ def test_cache_refreshes_manual_edits_config_and_non_git_deletes(tmp_path):
     assert list(storage.read_all_tasks()) == []
 
 
+@pytest.mark.parametrize("use_git", [True, False])
+def test_warm_cache_validates_bytes_and_decodes_only_changed_files(tmp_path, monkeypatch, use_git):
+    import os
+    storage, _ = make_storage(tmp_path)
+    if use_git:
+        subprocess.run(["git", "init", "-q", str(storage.project_root)], check=True)
+        subprocess.run(["git", "-C", str(storage.project_root), "-c", "user.name=test",
+                        "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "base"], check=True)
+    storage.create_task(id="Ab1Cd2", body="before", status="todo")
+    storage.create_task(id="Ab1Cd3", body="stable", status="todo")
+    storage.rebuild_cache()
+    original = storage.codec.loads
+    calls = []
+    def decode(text):
+        calls.append(text)
+        return original(text)
+    monkeypatch.setattr(storage.codec, "loads", decode)
+    assert len(list(storage.read_all_tasks())) == 2
+    assert not calls
+    path = storage.task_path("Ab1Cd2")
+    stamp = path.stat()
+    path.write_bytes(path.read_bytes().replace(b"before", b"edited"))
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert sorted(t["body"] for t in storage.read_all_tasks()) == ["edited", "stable"]
+    assert len(calls) == 1
+    assert len(list(storage.read_all_tasks())) == 2
+    assert len(calls) == 1
+    path.write_text("invalid task")
+    with pytest.raises(ValueError):
+        list(storage.read_all_tasks())
+
+
 def test_cache_backed_search_parity_and_timezone_boundaries(tmp_path):
     storage, config = make_storage(tmp_path, {"when": {"type": "datetime"}})
     storage.create_task(id="Ab1Cd2", body="needle", fields={"when": "2026-01-01T01:00:00+01:00"})

@@ -137,7 +137,13 @@ class TaskStorage:
             print(f"Warning: Parse error at {path}: {exc}")
 
     def _read_path(self, path: Path) -> Dict[str, Any]:
-        record = self.codec.loads(path.read_text(encoding="utf-8"))
+        return self._decode_path(path, path.read_bytes())
+
+    def _decode_path(self, path: Path, data: bytes) -> Dict[str, Any]:
+        # Preserve read_text's universal newline semantics. Parse the same
+        # snapshot used for cache validation even if the file is replaced.
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        record = self.codec.loads(text)
         expected = self.task_path(record["id"])
         if path.stem != record["id"] or path.parent.name != expected.parent.name:
             raise TaskFormatError(f"task id/path mismatch: {path}")
@@ -173,7 +179,7 @@ class TaskStorage:
         """Serve collections from a freshness-validated derived cache."""
         with self._cache_refresh_lock():
             fresh = self.cache.ensure_fresh(
-                self.tasks_root, self.project_root, self._config_hash(), self._read_path, self.normalized_hash
+                self.tasks_root, self.project_root, self._config_hash(), self._decode_path, self.normalized_hash
             )
             if not fresh:
                 TaskStorage.rebuild_cache(self, _cache_lock_held=True)
@@ -317,7 +323,7 @@ class TaskStorage:
             return archived["task_id"]
         with self._cache_refresh_lock():
             fresh = self.cache.ensure_fresh(
-                self.tasks_root, self.project_root, self._config_hash(), self._read_path, self.normalized_hash
+                self.tasks_root, self.project_root, self._config_hash(), self._decode_path, self.normalized_hash
             )
             if fresh:
                 return self.cache.case_collision(task_id)
@@ -1449,12 +1455,13 @@ class TaskStorage:
         hot_folds: Dict[str, str] = {}
         for filepath in self.get_files():
             path = Path(filepath)
-            record = self._read_path(path)
+            data = path.read_bytes()
+            record = self._decode_path(path, data)
             folded = record["id"].casefold()
             if folded in hot_folds:
                 raise ValueError(f"case-insensitive hot task ID collision: {record['id']}")
             hot_folds[folded] = record["id"]
-            records.append((plain_value(record), path, self.normalized_hash(record)))
+            records.append((plain_value(record), path, self.normalized_hash(record), hashlib.sha256(data).hexdigest()))
         from .archive import ArchiveFormatError, scan_archive_index
         archive_records, inventory = scan_archive_index(self.juno_root)
         for item in archive_records:
@@ -1482,7 +1489,7 @@ class TaskStorage:
         # only that short refresh phase; cache.query() remains outside this lease.
         with self._cache_refresh_lock():
             fresh = self.cache.ensure_fresh(
-                self.tasks_root, self.project_root, self._config_hash(), self._read_path, self.normalized_hash
+                self.tasks_root, self.project_root, self._config_hash(), self._decode_path, self.normalized_hash
             )
             archive_fresh = (
                 self.cache.archive_identity() == self.cache.archive_tree_identity(self.project_root)

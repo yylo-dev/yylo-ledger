@@ -15,6 +15,7 @@ from yylo_ledger.documents import DocumentStore, create_document
 
 
 def main():
+    count = int(sys.argv[1]) if len(sys.argv) > 1 else 5000
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / '.juno_task'
         tasks = root / 'tasks'
@@ -25,7 +26,7 @@ def main():
             **Config.DEFAULT_CONFIG['storage'], 'base_path': str(tasks)}}))
         template = MarkdownTaskCodec().dumps(dict(id='task_000000', status='todo', schema_version=1,
             body='example', created_date='2026-01-01T00:00:00Z', last_modified='2026-01-01T00:00:00Z'))
-        for i in range(5000):
+        for i in range(count):
             key = f'task_A{i:05d}'
             (shard / f'{key}.md').write_text(template.replace('task_000000', key))
         record = create_document(record_id='Aa1Bb2', title='Benchmark', profile='wiki',
@@ -39,7 +40,7 @@ def main():
             check=True, stdout=subprocess.PIPE)
         elapsed = time.perf_counter() - start
         assert json.loads(result.stdout) == record
-        print(f'legacy document lookup, 5000 unrelated hot tasks, no cache: {elapsed:.3f}s')
+        print(f'legacy document lookup, {count} unrelated hot tasks, no cache: {elapsed:.3f}s')
 
 
 if __name__ == '__main__':

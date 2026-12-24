@@ -65,7 +65,7 @@ setup(
     install_requires=RUNTIME_REQUIREMENTS,
     entry_points={
         "console_scripts": [
-            "yylo-ledger=yylo_ledger.cli:main",
+            "yylo-ledger=yylo_ledger:console_main",
             # Bounded 0.1 RC migration shims; each emits a deprecation action.
             "juno-ledger=yylo_ledger.cli:legacy_main",
             "ledger-juno=yylo_ledger.cli:legacy_main",

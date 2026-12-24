@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 class TaskCache:
@@ -36,7 +36,7 @@ class TaskCache:
           id TEXT PRIMARY KEY, id_fold TEXT NOT NULL, status TEXT NOT NULL, status_rank INTEGER NOT NULL,
           modified TEXT NOT NULL, commit_hash TEXT, body TEXT NOT NULL, response TEXT NOT NULL, json TEXT NOT NULL,
           source_path TEXT NOT NULL UNIQUE, source_size INTEGER NOT NULL,
-          source_mtime_ns INTEGER NOT NULL, source_sha256 TEXT NOT NULL
+          source_mtime_ns INTEGER NOT NULL, source_sha256 TEXT NOT NULL, file_sha256 TEXT
         );
         CREATE TABLE IF NOT EXISTS task_tags (
           task_id TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(task_id, tag)
@@ -119,7 +119,7 @@ class TaskCache:
         return hashlib.sha256(payload.encode()).hexdigest()
 
     def _write_record(self, db: sqlite3.Connection, record: Mapping[str, Any], path: Path, digest: str,
-                      *, index_text: bool = True):
+                      *, file_digest: Optional[str] = None, index_text: bool = True):
         stat = path.stat()
         plain = self._plain(record)
         task_id = plain["id"]
@@ -127,14 +127,14 @@ class TaskCache:
         old_status = old_status_row[0] if old_status_row else None
         new_status = plain.get("status", "backlog")
         db.execute("""INSERT OR REPLACE INTO tasks
-            (id,id_fold,status,status_rank,modified,commit_hash,body,response,json,source_path,source_size,source_mtime_ns,source_sha256)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            (id,id_fold,status,status_rank,modified,commit_hash,body,response,json,source_path,source_size,source_mtime_ns,source_sha256,file_sha256)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             task_id, task_id.casefold(), new_status,
             0 if new_status in ("backlog", "todo", "in_progress") else (1 if new_status in ("done", "archive") else 2),
             str(plain.get("last_modified", "")),
             plain.get("commit_hash"), plain.get("body", ""), plain.get("agent_response", ""),
             json.dumps(plain, ensure_ascii=False, separators=(",", ":")), str(path), stat.st_size,
-            stat.st_mtime_ns, digest,
+            stat.st_mtime_ns, digest, file_digest,
         ))
         if old_status != new_status:
             if old_status is not None:
@@ -256,7 +256,7 @@ class TaskCache:
                 self._finish_metadata(db, repository_root or path.parent, config_hash,
                                       changed_path=path)
 
-    def rebuild(self, records: Iterable[Tuple[Mapping[str, Any], Path, str]], repository_root: Path,
+    def rebuild(self, records: Iterable[Tuple[Mapping[str, Any], Path, str, str]], repository_root: Path,
                 config_hash: str = "", archive_records: Iterable[Mapping[str, Any]] = (),
                 archive_inventory: str = ""):
         for path in (self.path, Path(str(self.path) + "-wal"), Path(str(self.path) + "-shm")):
@@ -270,8 +270,8 @@ class TaskCache:
             # Populate ordinary/cache relation rows first, then feed FTS in one
             # set-based statement. Per-document FTS updates create/merge many
             # transient segments and become super-linear near 140k tasks.
-            for record, path, digest in records:
-                self._write_record(db, record, path, digest, index_text=False)
+            for record, path, digest, file_digest in records:
+                self._write_record(db, record, path, digest, file_digest=file_digest, index_text=False)
             db.execute("INSERT INTO task_text(task_id,body,response) SELECT id,body,response FROM tasks")
             db.execute("INSERT INTO task_text(task_text) VALUES('optimize')")
             for item in archive_records:
@@ -302,7 +302,7 @@ class TaskCache:
         return dict(db.execute("SELECT key, value FROM metadata"))
 
     def ensure_fresh(self, tasks_root: Path, repository_root: Path, config_hash: str,
-                     loader: Callable[[Path], Mapping[str, Any]], hasher: Callable[[Mapping[str, Any]], str]) -> bool:
+                     loader: Callable[[Path, bytes], Mapping[str, Any]], hasher: Callable[[Mapping[str, Any]], str]) -> bool:
         if not self.path.exists():
             return False
         try:
@@ -344,42 +344,41 @@ class TaskCache:
                             index += 1
                     index_signature = self._index_signature(repository_root)
                     metadata_changed = index_signature != metadata.get("git_index_signature")
-                    # Cache-created/new task files are untracked until the operator
-                    # commits them. Hash only that usually-small set on warm reads;
-                    # this closes the same-size/same-mtime direct-edit gap without
-                    # traversing every tracked task.
-                    for raw in json.loads(metadata.get("untracked_task_paths", "[]")):
-                        path = Path(raw)
-                        if path.exists():
-                            row = db.execute("SELECT source_sha256 FROM tasks WHERE source_path=?", (str(path),)).fetchone()
-                            try:
-                                if row is None or hasher(loader(path)) != row[0]: changed.add(path)
-                            except (OSError, ValueError): return False
-                        else:
-                            changed.add(path)
+                    # Untracked and dirty files need the same byte check.
+                    changed.update(map(Path, json.loads(metadata.get("untracked_task_paths", "[]"))))
                     directory_signature = self._directory_signature(tasks_root)
                     if directory_signature != metadata.get("directory_signature"):
                         changed.update(Path(p) for p in self._untracked_paths(repository_root, tasks_root))
                         metadata_changed = True
                 else:
-                    # Hash every file outside Git. Metadata-only checks can miss same-size/same-mtime edits.
-                    disk = {str(path): path for path in tasks_root.glob("*/*.md")}
-                    cached = {row[0]: row[1] for row in db.execute("SELECT source_path,source_sha256 FROM tasks")}
-                    for key, path in disk.items():
-                        try:
-                            if key not in cached or hasher(loader(path)) != cached[key]: changed.add(path)
-                        except (OSError, ValueError):
-                            return False
-                    changed.update(Path(key) for key in cached if key not in disk)
+                    # Include deleted files too. Never infer freshness from size or mtime.
+                    changed.update(tasks_root.glob("*/*.md"))
+                    changed.update(Path(row[0]) for row in db.execute("SELECT source_path FROM tasks"))
                 mutated = False
                 for path in changed:
-                    if path.suffix != ".md" or path.name == "config.json": continue
-                    if path.exists():
-                        record = loader(path)
+                    if path.suffix != ".md": continue
+                    try:
+                        data = path.read_bytes()
+                    except FileNotFoundError:
+                        data = None
+                    if data is not None:
+                        # The normalized digest drives cursor identity. A separate
+                        # byte digest lets us skip YAML only for the very same input.
+                        file_digest = hashlib.sha256(data).hexdigest()
+                        old = db.execute("SELECT source_sha256,file_sha256 FROM tasks WHERE source_path=?",
+                                         (str(path),)).fetchone()
+                        if old and old[1] == file_digest:
+                            continue
+                        record = loader(path, data)
                         digest = hasher(record)
-                        old = db.execute("SELECT source_sha256 FROM tasks WHERE source_path=?", (str(path),)).fetchone()
                         if old is None or old[0] != digest:
-                            self._write_record(db, record, path, digest); mutated = True
+                            self._write_record(db, record, path, digest, file_digest=file_digest)
+                            mutated = True
+                        else:
+                            # Formatting-only edits and canonical mutation upserts
+                            # (which have no byte witness) retain the same revision.
+                            db.execute("UPDATE tasks SET file_sha256=? WHERE source_path=?",
+                                       (file_digest, str(path)))
                     else:
                         row = db.execute("SELECT id FROM tasks WHERE source_path=?", (str(path),)).fetchone()
                         if row:
