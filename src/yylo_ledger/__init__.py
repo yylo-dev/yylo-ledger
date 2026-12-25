@@ -19,7 +19,7 @@ License: MIT
 from .identity import migrate_environment
 migrate_environment()
 
-__version__ = "0.4.0"
+__version__ = "0.4.2"
 __author__ = "JUNO AI INC."
 
 # Keep the public Python API without importing YAML, SQLite, the search
