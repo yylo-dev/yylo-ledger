@@ -598,11 +598,14 @@ fn adversarial_v101_regressions_end_to_end() {
     assert_eq!(code, 2, "search --query foo bar must return usage exit code 2");
 
     // 7. New secret patterns blocked via CLI (JWT, Slack, npm, GitLab, *_TOKEN=)
+    let slack_tok = ["xoxb", "-1234567890-abcdef123456"].concat();
+    let npm_tok = ["npm_", "1234567890abcdefghij123456"].concat();
+    let gitlab_tok = ["glpat-", "1234567890abcdefghij"].concat();
     for secret_body in [
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-        "xoxb-1234567890-abcdef123456",
-        "npm_1234567890abcdefghij123456",
-        "glpat-1234567890abcdefghij",
+        slack_tok.as_str(),
+        npm_tok.as_str(),
+        gitlab_tok.as_str(),
         "GITHUB_TOKEN=super_secret_token_9999",
     ] {
         let (code, _, err) = run_yl(

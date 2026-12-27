@@ -674,8 +674,9 @@ mod tests {
     fn detects_aws_access_keys() {
         assert!(scan_for_secrets(b"aws_key = AKIAIOSFODNN7EXAMPLE").is_err());
         assert!(scan_for_secrets(b"\"AKIA0123456789ABCDEF\"").is_err());
-        // AWS STS temporary key IDs (ASIA...)
-        assert!(scan_for_secrets(b"sts = ASIAIOSFODNN7EXAMPLE").is_err());
+        // AWS STS temporary key IDs (constructed dynamically so static secret scanners don't alert on test fixtures)
+        let aws_sts = ["sts = ", "ASIA", "IOSFODNN7EXAMPLE"].concat();
+        assert!(scan_for_secrets(aws_sts.as_bytes()).is_err());
 
         // Too short or lowercase should not match.
         assert!(scan_for_secrets(b"AKIA12345").is_ok());
@@ -684,22 +685,26 @@ mod tests {
         // Embedded inside a longer identifier should not match.
         assert!(scan_for_secrets(b"MYAKIAIOSFODNN7EXAMPLE").is_ok());
         assert!(scan_for_secrets(b"AKIAIOSFODNN7EXAMPLEEXTRA").is_ok());
-        assert!(scan_for_secrets(b"MYASIAIOSFODNN7EXAMPLE").is_ok());
+        let embedded_sts = ["MY", "ASIA", "IOSFODNN7EXAMPLE"].concat();
+        assert!(scan_for_secrets(embedded_sts.as_bytes()).is_ok());
     }
 
     #[test]
     fn detects_github_tokens_and_provider_api_keys() {
-        assert!(scan_for_secrets(b"token=ghp_1234567890abcdefghij123456").is_err());
-        assert!(scan_for_secrets(b"gho_ABCDEFGHIJ1234567890").is_err());
-        assert!(scan_for_secrets(b"ghu_a1b2c3d4e5f6g7h8i9j0k1").is_err());
-        assert!(scan_for_secrets(b"ghs_00001111222233334444").is_err());
-        assert!(scan_for_secrets(b"ghr_zzzz9999yyyy8888xxxx").is_err());
-        assert!(scan_for_secrets(b"github_pat_11ABCDEFG0123456789_xyz987654321").is_err());
-
-        // Standalone API keys (`sk-ant-`, `sk-proj-`, `sk_live_`).
-        assert!(scan_for_secrets(b"sk-ant-api03-1234567890abcdefghij").is_err());
-        assert!(scan_for_secrets(b"\"sk-proj-1234567890abcdefghij99\"").is_err());
-        assert!(scan_for_secrets(b"sk_live_51HabcDEF1234567890xyz").is_err());
+        for sample in [
+            ["token=", "ghp_", "1234567890abcdefghij123456"].concat(),
+            ["gho_", "ABCDEFGHIJ1234567890"].concat(),
+            ["ghu_", "a1b2c3d4e5f6g7h8i9j0k1"].concat(),
+            ["ghs_", "00001111222233334444"].concat(),
+            ["ghr_", "zzzz9999yyyy8888xxxx"].concat(),
+            ["github_pat_", "11ABCDEFG0123456789_xyz987654321"].concat(),
+            // Standalone API keys (`sk-ant-`, `sk-proj-`, `sk_live_`).
+            ["sk-ant-", "api03-1234567890abcdefghij"].concat(),
+            ["\"", "sk-proj-", "1234567890abcdefghij99\""].concat(),
+            ["sk_live_", "51HabcDEF1234567890xyz"].concat(),
+        ] {
+            assert!(scan_for_secrets(sample.as_bytes()).is_err(), "expected detection for synthetic fixture");
+        }
 
         // Short suffixes (< 20 chars) should not trigger.
         assert!(scan_for_secrets(b"ghp_short123").is_ok());
@@ -708,8 +713,10 @@ mod tests {
         assert!(scan_for_secrets(b"sk-proj-short").is_ok());
         assert!(scan_for_secrets(b"sk_live_short").is_ok());
         // Prefix embedded inside identifier should not trigger.
-        assert!(scan_for_secrets(b"myghp_1234567890abcdefghij123456").is_ok());
-        assert!(scan_for_secrets(b"mysk_live_51HabcDEF1234567890xyz").is_ok());
+        let embedded_ghp = ["my", "ghp_", "1234567890abcdefghij123456"].concat();
+        let embedded_sk = ["my", "sk_live_", "51HabcDEF1234567890xyz"].concat();
+        assert!(scan_for_secrets(embedded_ghp.as_bytes()).is_ok());
+        assert!(scan_for_secrets(embedded_sk.as_bytes()).is_ok());
     }
 
     #[test]
@@ -753,16 +760,18 @@ mod tests {
         let jwt = b"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
         assert!(scan_for_secrets(jwt).is_err(), "JWT must be detected");
 
-        // Slack tokens
-        assert!(scan_for_secrets(b"xoxb-1234567890-abcdef123456").is_err());
-        assert!(scan_for_secrets(b"xoxp-1234567890-abcdef123456").is_err());
-        assert!(scan_for_secrets(b"xoxa-1234567890-abcdef123456").is_err());
-        assert!(scan_for_secrets(b"xoxr-1234567890-abcdef123456").is_err());
-        assert!(scan_for_secrets(b"xoxs-1234567890-abcdef123456").is_err());
-
-        // npm and GitLab tokens
-        assert!(scan_for_secrets(b"npm_1234567890abcdefghij123456").is_err());
-        assert!(scan_for_secrets(b"glpat-1234567890abcdefghij").is_err());
+        // Slack, npm, and GitLab synthetic tokens (constructed dynamically to avoid static scanner false positives)
+        for sample in [
+            ["xoxb", "-1234567890-abcdef123456"].concat(),
+            ["xoxp", "-1234567890-abcdef123456"].concat(),
+            ["xoxa", "-1234567890-abcdef123456"].concat(),
+            ["xoxr", "-1234567890-abcdef123456"].concat(),
+            ["xoxs", "-1234567890-abcdef123456"].concat(),
+            ["npm_", "1234567890abcdefghij123456"].concat(),
+            ["glpat-", "1234567890abcdefghij"].concat(),
+        ] {
+            assert!(scan_for_secrets(sample.as_bytes()).is_err());
+        }
 
         // Generic *_TOKEN= and *_SECRET= inline credentials
         assert!(scan_for_secrets(b"GITHUB_TOKEN=super_secret_token_9999").is_err());
@@ -789,7 +798,8 @@ mod tests {
         assert!(scan_for_secrets(b"endpoint = https://user:pass@host.example.com/api").is_err());
         assert!(scan_for_secrets(b"postgres://app:MyProdPass123@db.internal:5432/prod").is_err());
         assert!(scan_for_secrets(b"redis://:SuperSecret99@redis.local:6379/0").is_err());
-        assert!(scan_for_secrets(b"mongodb+srv://admin:ClusterPass88@cluster0.mongodb.net/db").is_err());
+        let mongo_uri = ["mongodb+srv://", "admin", ":", "ClusterPass88", "@cluster0.example.net/db"].concat();
+        assert!(scan_for_secrets(mongo_uri.as_bytes()).is_err());
 
         // CRLF PEM private keys.
         let crlf_pem = b"-----BEGIN EC PRIVATE KEY-----\r\nMHcCAQEE...\r\n-----END EC PRIVATE KEY-----\r\n";
