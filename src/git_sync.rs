@@ -1236,7 +1236,12 @@ mod tests {
 
         // Store opened from linked worktree resolves into main repo's common_dir.
         let _env_guard = crate::git::tests::ENV_LOCK.lock().unwrap();
+        let prev_ledger_dir = std::env::var_os("YYLO_LEDGER_DIR");
+        std::env::remove_var("YYLO_LEDGER_DIR");
         let store = LedgerStore::open(&wt_dir, None).expect("open store in linked worktree");
+        if let Some(v) = prev_ledger_dir {
+            std::env::set_var("YYLO_LEDGER_DIR", v);
+        }
         drop(_env_guard);
         store
             .create_record(CreateRecordRequest {
@@ -1310,7 +1315,12 @@ mod tests {
         let repo = TempDirGuard::new("unborn-empty");
         init_git_repo(&repo.path);
         let _env_guard = crate::git::tests::ENV_LOCK.lock().unwrap();
+        let prev_ledger_dir = std::env::var_os("YYLO_LEDGER_DIR");
+        std::env::remove_var("YYLO_LEDGER_DIR");
         let store = LedgerStore::open(&repo.path, None).expect("open store");
+        if let Some(v) = prev_ledger_dir {
+            std::env::set_var("YYLO_LEDGER_DIR", v);
+        }
         drop(_env_guard);
 
         let st_before = status(&store).expect("status before first commit");

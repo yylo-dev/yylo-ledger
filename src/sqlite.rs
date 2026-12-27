@@ -46,7 +46,14 @@ const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 
 const MAX_BUSY_RETRIES: usize = 8;
 
-#[link(name = "sqlite3")]
+#[cfg_attr(
+    any(target_os = "windows", target_env = "musl"),
+    link(name = "sqlite3", kind = "static")
+)]
+#[cfg_attr(
+    not(any(target_os = "windows", target_env = "musl")),
+    link(name = "sqlite3")
+)]
 extern "C" {
     fn sqlite3_open_v2(
         filename: *const c_char,
