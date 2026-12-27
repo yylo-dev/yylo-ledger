@@ -1158,9 +1158,15 @@ mod tests {
         // Wrong shard prefix for record
         fs::create_dir_all(root.join("records").join("zz")).unwrap();
         fs::write(root.join("records").join("zz").join("doc_wrong.jsonl"), b"{}\n").unwrap();
-        // Unsafe characters in filename (quotes, tab)
-        fs::write(root.join("records").join("do").join("doc_\"bad\".jsonl"), b"{}\n").unwrap();
-        fs::write(root.join("records").join("do").join("doc_\tbad.jsonl"), b"{}\n").unwrap();
+        // Unsafe characters in filename (quotes, tab) — NTFS forbids these at the OS level,
+        // so test the filesystem filter on Unix and unit-test the validator on all platforms.
+        assert!(has_unsafe_path_chars("doc_\"bad\".jsonl"));
+        assert!(has_unsafe_path_chars("doc_\tbad.jsonl"));
+        #[cfg(unix)]
+        {
+            fs::write(root.join("records").join("do").join("doc_\"bad\".jsonl"), b"{}\n").unwrap();
+            fs::write(root.join("records").join("do").join("doc_\tbad.jsonl"), b"{}\n").unwrap();
+        }
         // Non-hex / wrong-length / temp object
         fs::write(root.join("objects").join("sha256").join("01").join("not-a-sha"), b"x").unwrap();
         fs::write(root.join("objects").join("sha256").join("01").join(".tmp-123"), b"x").unwrap();
