@@ -1,0 +1,24 @@
+[package]
+name = "yylo-ledger"
+version = "1.0.5"
+edition = "2021"
+description = "YYLO Ledger v1 — Sub-millisecond zero-crate native Rust system of record with immutable artifact revisioning, incremental SQLite FTS5, and automated Git orphan-ref persistence"
+license = "MIT"
+
+[lib]
+name = "yylo_ledger"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yylo-ledger"
+path = "src/main.rs"
+
+# Strict zero-crate policy: stdlib + system libsqlite3 only (0 proc-macros, 0 cargo downloads).
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
