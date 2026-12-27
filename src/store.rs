@@ -170,6 +170,13 @@ impl LedgerStore {
                 lock_path.display()
             ));
         }
+        #[cfg(not(unix))]
+        file.lock().map_err(|err| {
+            format!(
+                "failed to acquire write lock '{}': {err}",
+                lock_path.display()
+            )
+        })?;
 
         Ok(WriteLockGuard { _file: file })
     }
