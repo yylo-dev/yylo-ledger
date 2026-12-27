@@ -1235,7 +1235,9 @@ mod tests {
             .success());
 
         // Store opened from linked worktree resolves into main repo's common_dir.
+        let _env_guard = crate::git::tests::ENV_LOCK.lock().unwrap();
         let store = LedgerStore::open(&wt_dir, None).expect("open store in linked worktree");
+        drop(_env_guard);
         store
             .create_record(CreateRecordRequest {
                 id: Some("task_wt01".to_string()),
@@ -1307,7 +1309,9 @@ mod tests {
         // Brand-new `git init` repo with 0 commits (unborn HEAD) and empty ledger store.
         let repo = TempDirGuard::new("unborn-empty");
         init_git_repo(&repo.path);
+        let _env_guard = crate::git::tests::ENV_LOCK.lock().unwrap();
         let store = LedgerStore::open(&repo.path, None).expect("open store");
+        drop(_env_guard);
 
         let st_before = status(&store).expect("status before first commit");
         assert!(st_before.in_git_repo);
@@ -1324,6 +1328,7 @@ mod tests {
 
     #[test]
     fn auto_flush_is_enabled_by_default_and_respects_opt_out_values() {
+        let _env_guard = crate::git::tests::ENV_LOCK.lock().unwrap();
         let prev = std::env::var_os("YYLO_LEDGER_GIT_AUTO");
 
         std::env::remove_var("YYLO_LEDGER_GIT_AUTO");

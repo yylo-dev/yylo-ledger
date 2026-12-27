@@ -1414,6 +1414,7 @@ impl<'a> BulkImportWriter<'a> {
 /// Build `OpenOptions` with owner-only (`0o600`) creation mode at `open(2)` time on Unix,
 /// eliminating any `0o644` TOCTOU permission window before `chmod`.
 fn open_private_options() -> OpenOptions {
+    #[allow(unused_mut)]
     let mut opts = OpenOptions::new();
     #[cfg(unix)]
     {
