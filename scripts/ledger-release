@@ -465,6 +465,9 @@ cmd_pack() {
     esac
 
     mkdir -p "$out_dir"
+    if command -v cygpath >/dev/null 2>&1; then
+        out_dir="$(cygpath -u "$out_dir")"
+    fi
     generate_npm_packages "$out_dir/npm" "$ver" ""
 
     local built_targets="" tid
