@@ -1,0 +1,303 @@
+name: YYLO Ledger v1 Release & Publish
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run full 5-target build + pack + verify without publishing'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: yylo-ledger-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: '-D warnings'
+
+jobs:
+  preflight:
+    name: Preflight & Zero-Crate Gate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify SemVer tag & zero-crate Cargo.toml invariants
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(awk '/^\[package\]/{p=1;next}/^\[/{p=0}p&&/^version[[:space:]]*=/{gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/,"");print;exit}' Cargo.toml)"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [ "${TAG#v}" != "${VER}" ]; then
+              echo "::error::Tag ${TAG} does not match Cargo.toml version ${VER}"
+              exit 1
+            fi
+            SHOULD_PUBLISH="true"
+          else
+            TAG="v${VER}"
+            SHOULD_PUBLISH="false"
+            if [ "${{ inputs.dry_run }}" = "false" ]; then
+              SHOULD_PUBLISH="true"
+            fi
+          fi
+
+          deps="$(awk '/^\[(dev-|build-)?dependencies\]/{d=1;next}/^\[/{d=0}d{sub(/#.*$/,"");gsub(/^[[:space:]]+|[[:space:]]+$/,"");if(length)print}' Cargo.toml)"
+          if [ -n "${deps}" ]; then
+            echo "::error::Zero-crate invariant violated in Cargo.toml: ${deps}"
+            exit 1
+          fi
+
+          IS_PRE="false"
+          case "${VER}" in *-*) IS_PRE="true" ;; esac
+          {
+            echo "version=${VER}"
+            echo "tag=${TAG}"
+            echo "is_prerelease=${IS_PRE}"
+            echo "should_publish=${SHOULD_PUBLISH}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build (${{ matrix.target_id }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target_id: darwin-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            extra_target_id: darwin-x64
+            extra_rust_target: x86_64-apple-darwin
+            run_tests: true
+            ext: ''
+          - target_id: linux-x64-musl
+            os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            extra_target_id: ''
+            extra_rust_target: ''
+            run_tests: true
+            ext: ''
+          - target_id: linux-arm64-musl
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            extra_target_id: ''
+            extra_rust_target: ''
+            run_tests: true
+            ext: ''
+          - target_id: win32-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            extra_target_id: ''
+            extra_rust_target: ''
+            run_tests: false
+            ext: '.exe'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ matrix.rust_target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add "${{ matrix.rust_target }}"
+          if [ -n "${{ matrix.extra_rust_target }}" ]; then
+            rustup target add "${{ matrix.extra_rust_target }}"
+          fi
+
+      - name: Install musl & build static SQLite3 (FTS5) for Linux musl
+        if: startsWith(matrix.target_id, 'linux-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools libsqlite3-dev unzip curl
+          SQLITE_DIR="${RUNNER_TEMP}/sqlite-musl"
+          mkdir -p "${SQLITE_DIR}"
+          cd "${SQLITE_DIR}"
+          curl -fsSL https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip -o sqlite.zip
+          unzip -q -j sqlite.zip '*/sqlite3.c' '*/sqlite3.h'
+          musl-gcc -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -c sqlite3.c -o sqlite3.o
+          ar rcs libsqlite3.a sqlite3.o
+          echo "SQLITE_LIB_DIR=${SQLITE_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Build static SQLite3 (FTS5) for Windows MSVC
+        if: matrix.target_id == 'win32-x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sqliteDir = Join-Path $env:RUNNER_TEMP 'sqlite-msvc'
+          New-Item -ItemType Directory -Force -Path $sqliteDir | Out-Null
+          $zipPath = Join-Path $sqliteDir 'sqlite.zip'
+          Invoke-WebRequest -Uri 'https://www.sqlite.org/2025/sqlite-amalgamation-3490100.zip' -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $sqliteDir -Force
+          $srcDir = Get-ChildItem -Directory -Path $sqliteDir | Select-Object -First 1 -ExpandProperty FullName
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat'
+          cmd /c "`"$vcvars`" && cd /d `"$srcDir`" && cl /nologo /O2 /MD /DSQLITE_ENABLE_FTS5 /DSQLITE_THREADSAFE=1 /DSQLITE_OMIT_LOAD_EXTENSION /c sqlite3.c && lib /nologo /OUT:`"$sqliteDir\sqlite3.lib`" sqlite3.obj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $fwdDir = $sqliteDir -replace '\\', '/'
+          "SQLITE_LIB_DIR=$fwdDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache Rust release build
+        uses: actions/cache@v4
+        with:
+          path: target/${{ matrix.rust_target }}/release
+          key: yylo-ledger-${{ matrix.target_id }}-${{ hashFiles('Cargo.toml', 'src/**/*.rs') }}
+          restore-keys: |
+            yylo-ledger-${{ matrix.target_id }}-
+
+      - name: Test & build release (${{ matrix.rust_target }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.rust_target }}"
+          EXTRA_TARGET="${{ matrix.extra_rust_target }}"
+          if [ "${{ matrix.run_tests }}" = "true" ]; then
+            cargo test --quiet
+          fi
+          if [ -n "${SQLITE_LIB_DIR:-}" ]; then
+            RUSTFLAGS="-D warnings -L native=${SQLITE_LIB_DIR}" cargo build --release --target "$TARGET" --quiet
+          else
+            cargo build --release --target "$TARGET" --quiet
+          fi
+          if [ -n "$EXTRA_TARGET" ]; then
+            cargo build --release --target "$EXTRA_TARGET" --quiet
+          fi
+          "./target/${TARGET}/release/yylo-ledger${{ matrix.ext }}" --version
+
+      - name: Pack platform tarball & npm binary package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ledger-release pack --out "${RUNNER_TEMP}/release-${{ matrix.target_id }}" --target "${{ matrix.target_id }}" --skip-build
+          if [ -n "${{ matrix.extra_target_id }}" ]; then
+            bash scripts/ledger-release pack --out "${RUNNER_TEMP}/release-${{ matrix.extra_target_id }}" --target "${{ matrix.extra_target_id }}" --skip-build
+          fi
+
+      - name: Upload platform artifact bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: yylo-ledger-${{ matrix.target_id }}
+          path: ${{ runner.temp }}/release-${{ matrix.target_id }}
+          retention-days: 7
+
+      - name: Upload secondary platform artifact bundle (${{ matrix.extra_target_id }})
+        if: matrix.extra_target_id != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: yylo-ledger-${{ matrix.extra_target_id }}
+          path: ${{ runner.temp }}/release-${{ matrix.extra_target_id }}
+          retention-days: 7
+
+  publish:
+    name: Verify & Publish (GitHub + npm OIDC)
+    needs: [preflight, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - run: npm install -g npm@latest && npm --version
+
+      - name: Download all 5 platform bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: yylo-ledger-*
+          path: ${{ runner.temp }}/bundles
+
+      - name: Merge tarballs, npm packages & SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.preflight.outputs.version }}"
+          OUT="${RUNNER_TEMP}/dist-final"
+          mkdir -p "${OUT}/npm"
+
+          FIRST="$(find "${RUNNER_TEMP}/bundles" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          cp -R "${FIRST}/npm/@yylo-ledger" "${OUT}/npm/@yylo-ledger"
+          chmod 755 "${OUT}/npm/@yylo-ledger/bin/yylo-ledger.js"
+          cp "${FIRST}/install.sh" "${OUT}/install.sh"
+          chmod +x "${OUT}/install.sh"
+
+          : > "${OUT}/SHA256SUMS.txt"
+          for tid in darwin-arm64 darwin-x64 linux-x64-musl linux-arm64-musl win32-x64; do
+            bdir="${RUNNER_TEMP}/bundles/yylo-ledger-${tid}"
+            tb="yylo-ledger-v${VER}-${tid}.tar.gz"
+            cp "${bdir}/${tb}" "${OUT}/${tb}"
+            cp -R "${bdir}/npm/@yylo-ledger-${tid}" "${OUT}/npm/@yylo-ledger-${tid}"
+            chmod 755 "${OUT}/npm/@yylo-ledger-${tid}/bin/"*
+            (cd "${OUT}" && sha256sum "${tb}") >> "${OUT}/SHA256SUMS.txt"
+          done
+          (cd "${OUT}" && sha256sum "install.sh") >> "${OUT}/SHA256SUMS.txt"
+          (cd "${OUT}" && sha256sum -c SHA256SUMS.txt)
+
+          for pkg in "${OUT}"/npm/@yylo-ledger*; do
+            (cd "${pkg}" && npm pack --dry-run >/dev/null)
+          done
+
+      - name: Attest SLSA build provenance
+        if: needs.preflight.outputs.should_publish == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/dist-final/*.tar.gz
+            ${{ runner.temp }}/dist-final/install.sh
+            ${{ runner.temp }}/dist-final/SHA256SUMS.txt
+
+      - name: Create GitHub Release & Attempt npm OIDC Publish
+        if: needs.preflight.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VER: ${{ needs.preflight.outputs.version }}
+          IS_PRE: ${{ needs.preflight.outputs.is_prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/dist-final"
+          NPM_TAG="latest"
+          GH_EXTRA=""
+          if [ "${IS_PRE}" = "true" ]; then
+            NPM_TAG="next"
+            GH_EXTRA="--prerelease"
+          fi
+
+          gh release create "${TAG}" \
+            "${OUT}"/yylo-ledger-v"${VER}"-*.tar.gz \
+            "${OUT}/SHA256SUMS.txt" \
+            "${OUT}/install.sh" \
+            --title "YYLO Ledger ${TAG}" \
+            --verify-tag \
+            --generate-notes \
+            ${GH_EXTRA}
+
+          # Publish via OIDC Trusted Publishing once bootstrapped on npmjs.com
+          npm_pids=""
+          for tid in darwin-arm64 darwin-x64 linux-x64-musl linux-arm64-musl win32-x64; do
+            (cd "${OUT}/npm/@yylo-ledger-${tid}" && npm publish --provenance --access public --tag "${NPM_TAG}") &
+            npm_pids="${npm_pids} $!"
+          done
+          for pid in $npm_pids; do
+            wait "$pid"
+          done
+          (cd "${OUT}/npm/@yylo-ledger" && npm publish --provenance --access public --tag "${NPM_TAG}")

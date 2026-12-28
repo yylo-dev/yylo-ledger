@@ -1,0 +1,502 @@
+#!/usr/bin/env bash
+# Standalone release & npm packager for YYLO Ledger (yylo-ledger / yl).
+# Produces:
+#   - Standalone relocatable tarballs (yylo-ledger-v<VER>-<target>.tar.gz)
+#   - Standalone curl-pipe-safe install.sh + SHA256SUMS.txt + release-manifest.json
+#   - @yylo/ledger meta-package + 5 @yylo/ledger-<target> platform npm packages
+#     with full README.md documentation and https://yylo.dev links.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LEDGER_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+GITHUB_REPO="${YYLO_LEDGER_GITHUB_REPO:-yylo-dev/yylo-ledger}"
+NPM_SCOPE="${YYLO_NPM_SCOPE:-@yylo}"
+
+ok()   { printf '[ledger-release] [ok] %s\n' "$*"; }
+warn() { printf '[ledger-release] [warn] %s\n' "$*" >&2; }
+fail() { printf '[ledger-release] ERROR: %s\n' "$*" >&2; exit 1; }
+
+read_version() {
+    awk '/^\[package\]/{p=1;next}/^\[/{p=0}p&&/^version[[:space:]]*=/{gsub(/^version[[:space:]]*=[[:space:]]*"|".*$/,"");print;exit}' "$LEDGER_DIR/Cargo.toml"
+}
+
+detect_host_target() {
+    local os arch
+    os="$(uname -s)"
+    arch="$(uname -m)"
+    case "${os}:${arch}" in
+        Darwin:arm64|Darwin:aarch64) printf 'darwin-arm64' ;;
+        Darwin:x86_64)               printf 'darwin-x64' ;;
+        Linux:x86_64|Linux:amd64)    printf 'linux-x64-musl' ;;
+        Linux:aarch64|Linux:arm64)   printf 'linux-arm64-musl' ;;
+        MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64) printf 'win32-x64' ;;
+        *) fail "Unsupported host platform: ${os}/${arch}" ;;
+    esac
+}
+
+rust_triple_for_target() {
+    case "$1" in
+        darwin-arm64)     printf 'aarch64-apple-darwin' ;;
+        darwin-x64)       printf 'x86_64-apple-darwin' ;;
+        linux-x64-musl)   printf 'x86_64-unknown-linux-musl' ;;
+        linux-arm64-musl) printf 'aarch64-unknown-linux-musl' ;;
+        win32-x64)        printf 'x86_64-pc-windows-msvc' ;;
+        *) fail "Unknown target id: $1" ;;
+    esac
+}
+
+exe_ext_for_target() {
+    case "$1" in
+        win32-*) printf '.exe' ;;
+        *)       printf '' ;;
+    esac
+}
+
+npm_os_for_target() {
+    case "$1" in
+        darwin-*) printf 'darwin' ;;
+        linux-*)  printf 'linux' ;;
+        win32-*)  printf 'win32' ;;
+    esac
+}
+
+npm_cpu_for_target() {
+    case "$1" in
+        *-arm64|*-arm64-*) printf 'arm64' ;;
+        *-x64|*-x64-*)     printf 'x64' ;;
+    esac
+}
+
+file_bytes() {
+    wc -c < "$1" | tr -d '[:space:]'
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    fi
+}
+
+generate_npm_packages() {
+    local npm_root="$1"
+    local version="$2"
+    local built_targets="$3"
+
+    rm -rf "$npm_root"
+    mkdir -p "$npm_root/@yylo-ledger/bin"
+
+    cat > "$npm_root/@yylo-ledger/bin/yylo-ledger.js" <<'EOF'
+#!/usr/bin/env node
+'use strict';
+
+const path = require('node:path');
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+
+const PLATFORM_MAP = {
+  'darwin-arm64': '@yylo/ledger-darwin-arm64',
+  'darwin-x64': '@yylo/ledger-darwin-x64',
+  'linux-x64': '@yylo/ledger-linux-x64-musl',
+  'linux-arm64': '@yylo/ledger-linux-arm64-musl',
+  'win32-x64': '@yylo/ledger-win32-x64',
+};
+
+const key = `${process.platform}-${process.arch}`;
+const pkgName = PLATFORM_MAP[key];
+if (!pkgName) {
+  process.stderr.write(`@yylo/ledger: unsupported platform ${key}\n`);
+  process.exit(1);
+}
+
+const invoked = path.basename(process.argv[1] || 'yylo-ledger', process.platform === 'win32' ? '.exe' : '');
+const ext = process.platform === 'win32' ? '.exe' : '';
+
+let pkgJsonPath;
+try {
+  pkgJsonPath = require.resolve(`${pkgName}/package.json`);
+} catch {
+  process.stderr.write(`@yylo/ledger: native binary package ${pkgName} is not installed for ${key}.\n`);
+  process.stderr.write(`Reinstall with optional dependencies enabled or visit https://yylo.dev/docs/yylo-ledger.\n`);
+  process.exit(1);
+}
+
+const binPath = path.join(path.dirname(pkgJsonPath), 'bin', `yylo-ledger${ext}`);
+if (!fs.existsSync(binPath)) {
+  process.stderr.write(`@yylo/ledger: missing native binary ${binPath}\n`);
+  process.exit(1);
+}
+
+const res = spawnSync(binPath, process.argv.slice(2), {
+  stdio: 'inherit',
+  argv0: invoked,
+});
+if (res.error) {
+  process.stderr.write(`@yylo/ledger: failed to launch ${binPath}: ${res.error.message}\n`);
+  process.exit(1);
+}
+process.exit(res.status === null ? 1 : res.status);
+EOF
+    chmod +x "$npm_root/@yylo-ledger/bin/yylo-ledger.js"
+
+    cat > "$npm_root/@yylo-ledger/README.md" <<EOF
+# ${NPM_SCOPE}/ledger v${version}
+
+**Website & Docs:** https://yylo.dev · https://yylo.dev/docs/yylo-ledger
+
+Standalone native Rust + SQLite FTS5 system of record for AI agents and developers (\`yl\`, \`yylo-ledger\`).
+Zero external Cargo crates, zero Python venvs, sub-millisecond startup, immutable revisioned artifacts, secret-scan guards, and automatic background Git orphan-ref persistence (\`refs/yylo/ledger\`).
+
+## Install
+
+\`\`\`sh
+npm install -g ${NPM_SCOPE}/ledger
+\`\`\`
+
+> **Using the full YYLO suite?** [\`${NPM_SCOPE}/cli\`](https://www.npmjs.com/package/${NPM_SCOPE}/cli) already bundles \`yylo-ledger\` (\`yl\`) alongside \`yy\` and \`yylo-flow\`. Install \`${NPM_SCOPE}/ledger\` standalone when you only need the Ledger & Wiki engine.
+
+Or install standalone native binaries directly without Node:
+\`\`\`sh
+curl -fsSL https://github.com/${GITHUB_REPO}/releases/latest/download/install.sh | sh
+\`\`\`
+
+## Quick Start
+
+\`\`\`sh
+yl create --kind task --title "Ship v1.0.5" --tags release
+yl create --kind doc --profile wiki --title "Architecture" --content "# Overview"
+yl list --status todo
+yl search "Architecture"
+yl ready --json
+yl git-sync status
+\`\`\`
+
+## Features
+
+- **Immutable Revisioned Records & Blobs:** Content-addressed SHA-256 blobs + append-only JSONL history (\`get <id>@<rev>\`, \`edit --rev\`, \`history\`, \`diff\`, \`rollback --to N\`).
+- **Incremental SQLite FTS5 Search:** Sub-millisecond full-text trigram search across tasks, docs, and artifacts.
+- **Deterministic Secret Scanning:** Blocks accidental secret/credential commits before writing.
+- **Zero-Checkout Git Sync:** Automatically snapshots canonical store state to orphan ref \`refs/yylo/ledger\` without touching your working tree or code branches.
+
+## Documentation & Links
+
+- Website: https://yylo.dev
+- YYLO Ledger Docs: https://yylo.dev/docs/yylo-ledger
+- Project Overview: https://yylo.dev/projects/yylo-ledger
+- Full YYLO CLI Suite: https://www.npmjs.com/package/${NPM_SCOPE}/cli
+- Source Repository: https://github.com/${GITHUB_REPO}
+EOF
+
+    cat > "$npm_root/@yylo-ledger/package.json" <<EOF
+{
+  "name": "${NPM_SCOPE}/ledger",
+  "version": "${version}",
+  "description": "YYLO Ledger v1 — Sub-millisecond native Rust + SQLite FTS5 system of record for AI agents (yl / yylo-ledger)",
+  "license": "MIT",
+  "homepage": "https://yylo.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/${GITHUB_REPO}.git"
+  },
+  "bin": {
+    "yl": "bin/yylo-ledger.js",
+    "yl1": "bin/yylo-ledger.js",
+    "yylo-ledger": "bin/yylo-ledger.js",
+    "yylo-ledger-v1": "bin/yylo-ledger.js"
+  },
+  "files": [
+    "bin/yylo-ledger.js",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "${NPM_SCOPE}/ledger-darwin-arm64": "${version}",
+    "${NPM_SCOPE}/ledger-darwin-x64": "${version}",
+    "${NPM_SCOPE}/ledger-linux-x64-musl": "${version}",
+    "${NPM_SCOPE}/ledger-linux-arm64-musl": "${version}",
+    "${NPM_SCOPE}/ledger-win32-x64": "${version}"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
+EOF
+
+    local tid os_val cpu_val pkg_dir libc_field populated
+    for tid in darwin-arm64 darwin-x64 linux-x64-musl linux-arm64-musl win32-x64; do
+        os_val="$(npm_os_for_target "$tid")"
+        cpu_val="$(npm_cpu_for_target "$tid")"
+        pkg_dir="$npm_root/@yylo-ledger-${tid}"
+        mkdir -p "$pkg_dir"
+        libc_field=""
+        case "$tid" in
+            linux-*-musl) libc_field='  "libc": ["musl", "glibc"],' ;;
+        esac
+        populated="false"
+        case " $built_targets " in
+            *" $tid "*) populated="true" ;;
+        esac
+
+        {
+            printf '{\n'
+            printf '  "name": "%s/ledger-%s",\n' "$NPM_SCOPE" "$tid"
+            printf '  "version": "%s",\n' "$version"
+            printf '  "description": "Native YYLO Ledger v1 binary (%s)",\n' "$tid"
+            printf '  "license": "MIT",\n'
+            printf '  "homepage": "https://yylo.dev",\n'
+            printf '  "repository": {\n'
+            printf '    "type": "git",\n'
+            printf '    "url": "git+https://github.com/%s.git"\n' "$GITHUB_REPO"
+            printf '  },\n'
+            printf '  "os": ["%s"],\n' "$os_val"
+            printf '  "cpu": ["%s"],\n' "$cpu_val"
+            if [ -n "$libc_field" ]; then
+                printf '%s\n' "$libc_field"
+            fi
+            printf '  "files": ["bin", "README.md"],\n'
+            printf '  "preferUnplugged": true,\n'
+            printf '  "yyloTarget": "%s",\n' "$tid"
+            printf '  "yyloPopulated": %s,\n' "$populated"
+            printf '  "publishConfig": {\n'
+            printf '    "access": "public"\n'
+            printf '  }\n'
+            printf '}\n'
+        } > "$pkg_dir/package.json"
+
+        cat > "$pkg_dir/README.md" <<EOF
+# ${NPM_SCOPE}/ledger-${tid} v${version}
+
+Platform-specific native Rust \`yylo-ledger\` (\`yl\`) binary for \`${tid}\`, installed automatically as an optional dependency of [\`${NPM_SCOPE}/ledger\`](https://www.npmjs.com/package/${NPM_SCOPE}/ledger).
+
+Install the main package:
+\`\`\`sh
+npm install -g ${NPM_SCOPE}/ledger
+\`\`\`
+
+- Website & Docs: https://yylo.dev · https://yylo.dev/docs/yylo-ledger
+- Source: https://github.com/${GITHUB_REPO}
+EOF
+    done
+}
+
+write_install_script() {
+    local out_file="$1"
+    local version="$2"
+    cat > "$out_file" <<EOF
+#!/bin/sh
+# YYLO Ledger Standalone Installer — curl-pipe-safe, SHA-256 verified, zero Node/Python deps.
+# Website & Docs: https://yylo.dev/docs/yylo-ledger
+set -eu
+
+REPO="\${YYLO_LEDGER_GITHUB_REPO:-${GITHUB_REPO}}"
+VERSION="\${YYLO_LEDGER_VERSION:-v${version}}"
+PREFIX="\${YYLO_PREFIX:-\$HOME/.local}"
+LOCAL_TARBALL=""
+
+while [ "\$#" -gt 0 ]; do
+    case "\$1" in
+        --version) shift; VERSION="\$1" ;;
+        --prefix)  shift; PREFIX="\$1" ;;
+        --local)   shift; LOCAL_TARBALL="\$1" ;;
+        -h|--help)
+            printf 'Usage: install.sh [--version vX.Y.Z] [--prefix DIR] [--local TARBALL]\\n'
+            exit 0
+            ;;
+        *) printf 'install.sh: unknown argument: %s\\n' "\$1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+detect_target() {
+    os="\$(uname -s)"
+    arch="\$(uname -m)"
+    case "\${os}:\${arch}" in
+        Darwin:arm64|Darwin:aarch64) printf 'darwin-arm64' ;;
+        Darwin:x86_64)               printf 'darwin-x64' ;;
+        Linux:x86_64|Linux:amd64)    printf 'linux-x64-musl' ;;
+        Linux:aarch64|Linux:arm64)   printf 'linux-arm64-musl' ;;
+        *) printf 'Unsupported OS/arch: %s/%s\\n' "\$os" "\$arch" >&2; exit 1 ;;
+    esac
+}
+
+TARGET="\$(detect_target)"
+TARBALL="yylo-ledger-\${VERSION}-\${TARGET}.tar.gz"
+BIN_DIR="\${PREFIX}/bin"
+TMP_DIR="\$(mktemp -d "\${TMPDIR:-/tmp}/yylo-ledger-install.XXXXXX")"
+trap 'rm -rf "\$TMP_DIR"' EXIT
+
+if [ -n "\$LOCAL_TARBALL" ]; then
+    [ -f "\$LOCAL_TARBALL" ] || { printf 'Local tarball not found: %s\\n' "\$LOCAL_TARBALL" >&2; exit 1; }
+    ARCHIVE="\$LOCAL_TARBALL"
+else
+    BASE_URL="https://github.com/\${REPO}/releases/download/\${VERSION}"
+    ARCHIVE="\${TMP_DIR}/\${TARBALL}"
+    curl -fsSL "\${BASE_URL}/\${TARBALL}" -o "\$ARCHIVE"
+    if curl -fsSL "\${BASE_URL}/SHA256SUMS.txt" -o "\${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
+        expected="\$(grep " \${TARBALL}\$" "\${TMP_DIR}/SHA256SUMS.txt" | awk '{print \$1}' | head -n 1)"
+        if [ -n "\$expected" ]; then
+            if command -v sha256sum >/dev/null 2>&1; then
+                actual="\$(sha256sum "\$ARCHIVE" | awk '{print \$1}')"
+            else
+                actual="\$(shasum -a 256 "\$ARCHIVE" | awk '{print \$1}')"
+            fi
+            [ "\$expected" = "\$actual" ] || { printf 'SHA-256 mismatch for %s\\n' "\$TARBALL" >&2; exit 1; }
+        fi
+    fi
+fi
+
+mkdir -p "\$BIN_DIR"
+tar -xzf "\$ARCHIVE" -C "\$TMP_DIR"
+cp -P "\$TMP_DIR/bin/"* "\$BIN_DIR/"
+chmod +x "\$BIN_DIR/yylo-ledger"
+printf 'Installed yylo-ledger (%s) into %s\\n' "\$VERSION" "\$BIN_DIR"
+"\$BIN_DIR/yylo-ledger" --version
+EOF
+    chmod +x "$out_file"
+}
+
+pack_single_target() {
+    local tid="$1"
+    local out_dir="$2"
+    local ver="$3"
+    local skip_build="$4"
+    local host_tid="$5"
+
+    local triple ext bin_subdir
+    triple="$(rust_triple_for_target "$tid")"
+    ext="$(exe_ext_for_target "$tid")"
+
+    if [ "$tid" = "$host_tid" ]; then
+        if [ "$skip_build" -eq 0 ]; then
+            (cd "$LEDGER_DIR" && RUSTFLAGS="-D warnings" cargo build --release --quiet)
+        fi
+        if [ -f "$LEDGER_DIR/target/${triple}/release/yylo-ledger${ext}" ]; then
+            bin_subdir="target/${triple}/release"
+        else
+            bin_subdir="target/release"
+        fi
+    else
+        if [ "$skip_build" -eq 0 ]; then
+            if ! command -v rustup >/dev/null 2>&1 || ! rustup target list --installed | grep -qx "$triple"; then
+                warn "Skipping cross-target $tid ($triple not installed via rustup; built natively in CI matrix)"
+                return 1
+            fi
+            (cd "$LEDGER_DIR" && RUSTFLAGS="-D warnings" cargo build --release --target "$triple" --quiet)
+        fi
+        bin_subdir="target/${triple}/release"
+    fi
+
+    local ledger_bin="$LEDGER_DIR/${bin_subdir}/yylo-ledger${ext}"
+    [ -f "$ledger_bin" ] || fail "Missing binary: $ledger_bin"
+
+    local stage
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/yylo-ledger-pack-${tid}.XXXXXX")"
+    mkdir -p "$stage/bin"
+    cp "$ledger_bin" "$stage/bin/yylo-ledger${ext}"
+    chmod 755 "$stage/bin/yylo-ledger${ext}"
+
+    if [ -z "$ext" ]; then
+        local alias_name
+        for alias_name in yl yl1 yylo-ledger-v1; do
+            ln -sf "yylo-ledger" "$stage/bin/$alias_name"
+        done
+    fi
+    [ -f "$LEDGER_DIR/README.md" ] && cp "$LEDGER_DIR/README.md" "$stage/README.md"
+
+    local npm_plat_dir="$out_dir/npm/@yylo-ledger-${tid}"
+    if [ -d "$npm_plat_dir" ]; then
+        rm -rf "$npm_plat_dir/bin"
+        mkdir -p "$npm_plat_dir/bin"
+        cp "$ledger_bin" "$npm_plat_dir/bin/yylo-ledger${ext}"
+        chmod 755 "$npm_plat_dir/bin/yylo-ledger${ext}"
+    fi
+
+    local tarball_name="yylo-ledger-v${ver}-${tid}.tar.gz"
+    local tarball_path="$out_dir/$tarball_name"
+    COPYFILE_DISABLE=1 tar -czf "$tarball_path" -C "$stage" .
+    rm -rf "$stage"
+    ok "Packed $tarball_name ($(fmt_bytes "$(file_bytes "$tarball_path")"))"
+    return 0
+}
+
+fmt_bytes() {
+    local b="$1"
+    if [ "$b" -ge 1048576 ]; then
+        awk -v b="$b" 'BEGIN { printf "%.2f MiB", b/1048576 }'
+    elif [ "$b" -ge 1024 ]; then
+        awk -v b="$b" 'BEGIN { printf "%.1f KiB", b/1024 }'
+    else
+        printf '%s B' "$b"
+    fi
+}
+
+cmd_pack() {
+    local out_dir="$LEDGER_DIR/dist/release"
+    local target_mode="host"
+    local skip_build=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --out)        shift; out_dir="$1" ;;
+            --target)     shift; target_mode="$1" ;;
+            --skip-build) skip_build=1 ;;
+            -h|--help)
+                printf 'Usage: ledger-release pack [--out DIR] [--target host|all|<tid>] [--skip-build]\n'
+                exit 0
+                ;;
+            *) fail "Unknown flag: $1" ;;
+        esac
+        shift
+    done
+
+    local ver host_tid requested_targets
+    ver="$(read_version)"
+    host_tid="$(detect_host_target)"
+    case "$target_mode" in
+        host) requested_targets="$host_tid" ;;
+        all)  requested_targets="darwin-arm64 darwin-x64 linux-x64-musl linux-arm64-musl win32-x64" ;;
+        *)    requested_targets="$target_mode" ;;
+    esac
+
+    mkdir -p "$out_dir"
+    generate_npm_packages "$out_dir/npm" "$ver" ""
+
+    local built_targets="" tid
+    for tid in $requested_targets; do
+        if pack_single_target "$tid" "$out_dir" "$ver" "$skip_build" "$host_tid"; then
+            built_targets="${built_targets:+$built_targets }$tid"
+        fi
+    done
+    [ -n "$built_targets" ] || fail "No targets packed"
+
+    # Re-stamp yyloPopulated in npm package.json while preserving copied bins
+    for tid in $built_targets; do
+        local pjson="$out_dir/npm/@yylo-ledger-${tid}/package.json"
+        if [ -f "$pjson" ]; then
+            sed 's/"yyloPopulated": false/"yyloPopulated": true/' "$pjson" > "$pjson.tmp" && mv "$pjson.tmp" "$pjson"
+        fi
+    done
+
+    write_install_script "$out_dir/install.sh" "$ver"
+
+    : > "$out_dir/SHA256SUMS.txt"
+    for f in "$out_dir"/yylo-ledger-v"${ver}"-*.tar.gz "$out_dir/install.sh"; do
+        [ -f "$f" ] || continue
+        printf '%s  %s\n' "$(sha256_file "$f")" "$(basename "$f")" >> "$out_dir/SHA256SUMS.txt"
+    done
+    ok "Generated SHA256SUMS.txt & install.sh -> $out_dir"
+}
+
+sub="${1:-}"
+shift || true
+case "$sub" in
+    pack) cmd_pack "$@" ;;
+    -h|--help|"") printf 'Usage: ledger-release pack [--out DIR] [--target host|all|<tid>] [--skip-build]\n' ;;
+    *) fail "Unknown subcommand: $sub" ;;
+esac
